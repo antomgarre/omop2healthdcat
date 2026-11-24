@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from ..models import DatasetProfile, DqdSummary, SdcConfig
+from ..models import DatasetProfile, DqdSummary, SdcAuditTrace, SdcConfig
 from ..privacy import (
     clamp_typical_age_bounds,
     percentiles_from_age_histogram,
@@ -16,26 +16,51 @@ from ..vocab_mapper import map_omop_vocabularies
 
 DPV_PD_BASE = "https://w3id.org/dpv/dpv-pd#"
 
-# Achilles domain record-count analysis ID -> (OMOP table name, human domain label)
+# Achilles primary clinical event record-count analysis ID -> (OMOP table name, human domain label)
 DOMAIN_RECORD_ANALYSES: dict[int, tuple[str, str]] = {
     201: ("visit_occurrence", "Visits"),
     401: ("condition_occurrence", "Conditions"),
+    501: ("death", "Mortality"),
     601: ("procedure_occurrence", "Procedures"),
     701: ("drug_exposure", "Drug Exposures"),
     801: ("observation", "Observations"),
+    1301: ("visit_detail", "Visit Details"),
     1801: ("measurement", "Measurements"),
     2101: ("device_exposure", "Devices"),
+    2201: ("note", "Clinical Notes"),
 }
 
-# Fallback person-count analysis ID -> OMOP table name
+# Derived eras, payer periods, and structural tables (tracked for CSVW, NOT summed into records)
+AUXILIARY_TABLE_ANALYSES: dict[int, str] = {
+    300: "provider",
+    301: "provider",
+    900: "drug_era",
+    901: "drug_era",
+    1000: "condition_era",
+    1001: "condition_era",
+    1100: "location",
+    1101: "location",
+    1200: "care_site",
+    1201: "care_site",
+    1409: "payer_plan_period",
+    1411: "payer_plan_period",
+    1425: "payer_plan_period",
+}
+
+# Concept-bearing person-count analysis ID -> OMOP table name
 DOMAIN_PERSON_ANALYSES: dict[int, str] = {
     200: "visit_occurrence",
     400: "condition_occurrence",
+    500: "death",
     600: "procedure_occurrence",
     700: "drug_exposure",
     800: "observation",
+    900: "drug_era",
+    1000: "condition_era",
+    1300: "visit_detail",
     1800: "measurement",
     2100: "device_exposure",
+    2200: "note",
 }
 
 CANONICAL_TABLE_ORDER = [
@@ -54,7 +79,20 @@ CANONICAL_TABLE_ORDER = [
     "specimen",
     "condition_era",
     "drug_era",
+    "payer_plan_period",
+    "location",
+    "care_site",
+    "provider",
 ]
+
+
+def table_for_analysis(analysis_id: int) -> str | None:
+    """Return OMOP table name associated with an Achilles analysis_id, if any."""
+    if analysis_id in DOMAIN_RECORD_ANALYSES:
+        return DOMAIN_RECORD_ANALYSES[analysis_id][0]
+    if analysis_id in DOMAIN_PERSON_ANALYSES:
+        return DOMAIN_PERSON_ANALYSES[analysis_id]
+    return AUXILIARY_TABLE_ANALYSES.get(analysis_id)
 
 
 def parse_date_safe(val: Any) -> date | None:
@@ -169,6 +207,31 @@ def metadata_from_dqd(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compute_attained_upper_age(
+    *,
+    min_age: int | None,
+    obs_length_p90_days: float | None,
+    observed_age_decile_bins: list[tuple[int, int]],
+    sdc: SdcConfig,
+) -> int | None:
+    if obs_length_p90_days is not None and obs_length_p90_days > 0:
+        obs_p90_years = int(round(obs_length_p90_days / 365.25))
+        base_entry = min_age if min_age is not None else 0
+        return min(120, base_entry + obs_p90_years)
+
+    if observed_age_decile_bins:
+        _, decile_high = percentiles_from_age_histogram(
+            observed_age_decile_bins,
+            p_low=sdc.age_lower_percentile,
+            p_high=sdc.age_upper_percentile,
+            min_cell_count=sdc.min_cell_count,
+        )
+        if decile_high is not None:
+            return min(120, decile_high + 5)
+
+    return None
+
+
 def build_profile_from_signals(
     *,
     cdm_meta: dict[str, Any],
@@ -183,19 +246,43 @@ def build_profile_from_signals(
     has_non_zero_race: bool,
     vocab_ids: set[str],
     dqd: DqdSummary | None,
+    suppressed_candidates: set[str] | None = None,
+    obs_length_p90_days: float | None = None,
+    observed_age_decile_bins: list[tuple[int, int]] | None = None,
 ) -> DatasetProfile:
     """Assemble and privacy-sanitize a DatasetProfile from raw extracted signals."""
     min_cell = sdc.min_cell_count
 
     safe_persons = suppress_and_round(raw_persons, min_cell, sdc.person_rounding)
+    if raw_persons is None:
+        individuals_status = "not_available"
+    elif safe_persons is None:
+        individuals_status = "suppressed_small_cell"
+    elif sdc.person_rounding <= 1:
+        individuals_status = "exact"
+    else:
+        individuals_status = "rounded"
+
     raw_total_records = sum(v for v in raw_records_by_domain.values() if v and v > 0)
+    has_records = raw_total_records > 0
     safe_records = suppress_and_round(
-        raw_total_records if raw_total_records > 0 else None,
+        raw_total_records if has_records else None,
         min_cell,
         sdc.record_rounding,
     )
+    if not has_records:
+        records_status = "not_available"
+    elif safe_records is None:
+        records_status = "suppressed_small_cell"
+    elif sdc.record_rounding <= 1:
+        records_status = "exact"
+    else:
+        records_status = "rounded"
 
     min_age, max_age = clamp_typical_age_bounds(*dist_age_bounds)
+    age_method = (
+        "entry_age_p10_p90" if (min_age is not None or max_age is not None) else "not_available"
+    )
     if (min_age is None or max_age is None) and age_histogram_bins:
         h_low, h_high = percentiles_from_age_histogram(
             age_histogram_bins,
@@ -205,8 +292,23 @@ def build_profile_from_signals(
         )
         min_age = min_age if min_age is not None else h_low
         max_age = max_age if max_age is not None else h_high
+        if min_age is not None or max_age is not None:
+            age_method = "entry_age_p10_p90"
+
+    attained_p90 = _compute_attained_upper_age(
+        min_age=min_age,
+        obs_length_p90_days=obs_length_p90_days,
+        observed_age_decile_bins=observed_age_decile_bins or [],
+        sdc=sdc,
+    )
+    if attained_p90 is not None and (max_age is None or (max_age <= 1 and attained_p90 > max_age)):
+        max_age = attained_p90
+        age_method = "entry_p10_plus_longitudinal_followup_p90"
 
     t_start, t_end = truncate_yyyymm_bounds(observed_yyyymms, sdc.temporal_granularity)
+    temporal_truncation = sdc.temporal_granularity if (t_start or t_end) else "not_available"
+
+    suppressed_tables = sorted((suppressed_candidates or set()) - populated_tables_set)
 
     # Order populated tables canonically, filtering anything unknown/empty
     ordered_tables = [t for t in CANONICAL_TABLE_ORDER if t in populated_tables_set]
@@ -235,6 +337,17 @@ def build_profile_from_signals(
     src_abbr = str(
         cdm_meta.get("cdm_source_abbreviation") or src_name.replace(" ", "_")[:20]
     ).strip()
+
+    sdc_audit = SdcAuditTrace(
+        min_cell_count=min_cell,
+        person_rounding=sdc.person_rounding,
+        record_rounding=sdc.record_rounding,
+        individuals_status=individuals_status,  # type: ignore[arg-type]
+        records_status=records_status,  # type: ignore[arg-type]
+        suppressed_tables=suppressed_tables,
+        age_method=age_method,
+        temporal_truncation=temporal_truncation,
+    )
 
     return DatasetProfile(
         cdm_source_name=src_name,
@@ -274,4 +387,5 @@ def build_profile_from_signals(
         personal_data_types=dpv_types,
         clinical_domains=clinical_domains,
         dqd=dqd,
+        sdc_audit=sdc_audit,
     )

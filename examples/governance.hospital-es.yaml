@@ -15,6 +15,7 @@ health_themes:
   - "HEALTH_SYSTEMS"
   - "NONCOMMUNICABLE_DISEASES"
 accrual_periodicity: "MONTHLY"
+temporal_resolution: "P1D"
 
 publisher:
   name: "Hospital Universitario Demo (Madrid)"

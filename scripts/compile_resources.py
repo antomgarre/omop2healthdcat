@@ -167,18 +167,26 @@ def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
     return len(serializable)
 
 
-def compile_omop_v54_fields(ohdsi_dir: Path, out_dir: Path) -> tuple[int, int]:
-    """Compile OMOP CDM v5.4 table and field definitions into CSVW metadata JSON."""
+def compile_omop_fields(
+    ohdsi_dir: Path,
+    out_dir: Path,
+    *,
+    version_tag: str,
+    table_csv: str,
+    field_csv: str,
+    out_json: str,
+) -> tuple[int, int]:
+    """Compile OMOP CDM table and field definitions into CSVW metadata JSON."""
     tables: dict[str, dict[str, object]] = {}
 
-    with (ohdsi_dir / "OMOP_CDMv5.4_Table_Level.csv").open(encoding="utf-8") as fp:
+    with (ohdsi_dir / table_csv).open(encoding="utf-8") as fp:
         for row in csv.DictReader(fp):
             tname = row["cdmTableName"].strip().lower()
-            desc = (row.get("tableDescription") or f"OMOP CDM v5.4 table {tname}").strip()
+            desc = (row.get("tableDescription") or f"OMOP CDM v{version_tag} table {tname}").strip()
             tables[tname] = {"description": " ".join(desc.split()), "columns": []}
 
     field_count = 0
-    with (ohdsi_dir / "OMOP_CDMv5.4_Field_Level.csv").open(encoding="utf-8") as fp:
+    with (ohdsi_dir / field_csv).open(encoding="utf-8") as fp:
         for row in csv.DictReader(fp):
             tname = row["cdmTableName"].strip().lower()
             fname = row["cdmFieldName"].strip().lower()
@@ -186,11 +194,13 @@ def compile_omop_v54_fields(ohdsi_dir: Path, out_dir: Path) -> tuple[int, int]:
             csvw_dt = OMOP_TO_CSVW_DATATYPE.get(raw_dt, "string")
             guidance = (row.get("userGuidance") or "").strip()
             desc = (
-                " ".join(guidance.split()) if guidance else f"OMOP CDM v5.4 field {tname}.{fname}"
+                " ".join(guidance.split())
+                if guidance
+                else f"OMOP CDM v{version_tag} field {tname}.{fname}"
             )
             is_req = row.get("isRequired", "").strip().lower() == "yes"
             table_entry = tables.setdefault(
-                tname, {"description": f"OMOP CDM v5.4 table {tname}", "columns": []}
+                tname, {"description": f"OMOP CDM v{version_tag} table {tname}", "columns": []}
             )
             cols = table_entry["columns"]
             assert isinstance(cols, list)
@@ -204,7 +214,7 @@ def compile_omop_v54_fields(ohdsi_dir: Path, out_dir: Path) -> tuple[int, int]:
             )
             field_count += 1
 
-    out_path = out_dir / "omop_cdm_v54_fields.json"
+    out_path = out_dir / out_json
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as fp:
         json.dump(tables, fp, indent=2, ensure_ascii=False, sort_keys=True)
@@ -234,10 +244,26 @@ def main() -> None:
 
     n_shacl = copy_shacl_shapes(ehds_dir, args.output_dir)
     n_skos = compile_eu_skos_index(ehds_dir, args.output_dir)
-    n_tables, n_fields = compile_omop_v54_fields(ohdsi_dir, args.output_dir)
+    n_t54, n_f54 = compile_omop_fields(
+        ohdsi_dir,
+        args.output_dir,
+        version_tag="5.4",
+        table_csv="OMOP_CDMv5.4_Table_Level.csv",
+        field_csv="OMOP_CDMv5.4_Field_Level.csv",
+        out_json="omop_cdm_v54_fields.json",
+    )
+    n_t53, n_f53 = compile_omop_fields(
+        ohdsi_dir,
+        args.output_dir,
+        version_tag="5.3",
+        table_csv="OMOP_CDMv5.3_Table_Level.csv",
+        field_csv="OMOP_CDMv5.3_Field_Level.csv",
+        out_json="omop_cdm_v53_fields.json",
+    )
     print(
         f"Compiled {n_shacl} SHACL files, {n_skos} EU SKOS concepts, "
-        f"and {n_tables} OMOP v5.4 tables ({n_fields} fields) into {args.output_dir}"
+        f"OMOP v5.4 ({n_t54} tables/{n_f54} fields), and "
+        f"OMOP v5.3 ({n_t53} tables/{n_f53} fields) into {args.output_dir}"
     )
 
 

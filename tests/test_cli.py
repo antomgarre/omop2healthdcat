@@ -18,6 +18,8 @@ def test_cli_demo_and_validate(tmp_path: Path) -> None:
     assert (out_dir / "profile.json").is_file()
     assert (out_dir / "dataset.ttl").is_file()
     assert (out_dir / "dataset.jsonld").is_file()
+    assert (out_dir / "audit_report.html").is_file()
+    assert (out_dir / "audit_report.md").is_file()
 
     val_res = runner.invoke(app, ["validate", str(out_dir / "dataset.ttl")])
     assert val_res.exit_code == 0, val_res.output
@@ -51,6 +53,7 @@ def test_cli_generate_from_dir_and_sql(tmp_path: Path) -> None:
         conn.commit()
 
     jsonld_out = tmp_path / "from_sql.jsonld"
+    rep_out = tmp_path / "dpo_report.html"
     res_sql = runner.invoke(
         app,
         [
@@ -59,9 +62,41 @@ def test_cli_generate_from_dir_and_sql(tmp_path: Path) -> None:
             f"sqlite:///{sqlite_path}",
             "--governance",
             str(root / "governance.hospital-es.yaml"),
+            "--report",
+            str(rep_out),
             "--output",
             str(jsonld_out),
         ],
     )
     assert res_sql.exit_code == 0, res_sql.output
     assert jsonld_out.is_file()
+    assert rep_out.is_file() and "Zero Patient-Level Data Exported" in rep_out.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_cli_vocab_and_init(tmp_path: Path) -> None:
+    res_list = runner.invoke(app, ["vocab"])
+    assert res_list.exit_code == 0, res_list.output
+    assert "healthcategories" in res_list.output
+
+    res_search = runner.invoke(app, ["vocab", "publisher-type", "--search", "hospital"])
+    assert res_search.exit_code == 0, res_search.output
+    assert "inpatient-institute" in res_search.output.replace("\n", "")
+
+    gov_out = tmp_path / "generated_gov.yaml"
+    res_init = runner.invoke(
+        app,
+        [
+            "init",
+            "--output",
+            str(gov_out),
+            "--preset",
+            "es",
+            "--hospital-name",
+            "Hospital Clínico Test",
+        ],
+    )
+    assert res_init.exit_code == 0, res_init.output
+    assert gov_out.is_file()
+    assert "Hospital Clínico Test" in gov_out.read_text(encoding="utf-8")

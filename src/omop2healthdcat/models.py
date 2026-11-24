@@ -91,6 +91,9 @@ class GovernanceConfig(BaseModel):
     accrual_periodicity: str = "MONTHLY"
     documentation_urls: list[str] = Field(default_factory=list)
     landing_page: str | None = None
+    temporal_resolution: str | None = "P1D"
+    is_referenced_by: list[str] = Field(default_factory=list)
+    relations: list[str] = Field(default_factory=list)
     retention_start: date | None = None
     retention_end: date | None = None
     distributions: list[DistributionConfig] = Field(min_length=1)
@@ -118,6 +121,23 @@ class DqdSummary(BaseModel):
     report_url: str | None = None
 
 
+class SdcAuditTrace(BaseModel):
+    """Non-disclosive audit metadata explaining SDC privacy transformations applied."""
+
+    min_cell_count: int
+    person_rounding: int
+    record_rounding: int
+    individuals_status: Literal["rounded", "exact", "suppressed_small_cell", "not_available"] = (
+        "not_available"
+    )
+    records_status: Literal["rounded", "exact", "suppressed_small_cell", "not_available"] = (
+        "not_available"
+    )
+    suppressed_tables: list[str] = Field(default_factory=list)
+    age_method: str = "not_available"
+    temporal_truncation: str = "not_available"
+
+
 class DatasetProfile(BaseModel):
     """Canonical Layer-1 Intermediate Representation extracted from OMOP + Achilles + DQD."""
 
@@ -142,3 +162,4 @@ class DatasetProfile(BaseModel):
     personal_data_types: list[str] = Field(default_factory=list)
     clinical_domains: list[str] = Field(default_factory=list)
     dqd: DqdSummary | None = None
+    sdc_audit: SdcAuditTrace | None = None

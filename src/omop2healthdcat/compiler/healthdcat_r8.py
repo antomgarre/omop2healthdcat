@@ -30,6 +30,23 @@ OMOP_STANDARD_URI = URIRef(f"{HDEU_AUTH_BASE}/standard/OMOP-CDM")
 HEAL_THEME_URI = URIRef(f"{EU_AUTH_BASE}/data-theme/HEAL")
 STATISTICAL_TYPE_URI = URIRef(f"{EU_AUTH_BASE}/dataset-type/STATISTICAL")
 ADMS_PUB_NATIONAL_URI = URIRef("http://purl.org/adms/publishertype/NationalAuthority")
+DEFAULT_CC_BY_4_0 = "http://publications.europa.eu/resource/authority/licence/CC_BY_4_0"
+ADMS_LIC_BASE = "http://purl.org/adms/licencetype"
+
+
+def _add_license(graph: Graph, dist_uri: URIRef, lic_str: str) -> None:
+    """Attach dct:license with an explicit ADMS LicenceType to avoid SHACL warnings."""
+    lic_uri = URIRef(lic_str)
+    graph.add((dist_uri, DCTERMS.license, lic_uri))
+    graph.add((lic_uri, RDF.type, DCTERMS.LicenseDocument))
+    upper = lic_str.upper()
+    if "CC_BY" in upper or "CC-BY" in upper:
+        lic_type = URIRef(f"{ADMS_LIC_BASE}/Attribution")
+    elif "CC0" in upper or "PUBLICDOMAIN" in upper:
+        lic_type = URIRef(f"{ADMS_LIC_BASE}/PublicDomain")
+    else:
+        lic_type = URIRef(f"{ADMS_LIC_BASE}/OtherRestrictiveClauses")
+    graph.add((lic_uri, DCTERMS.type, lic_type))
 
 
 def _resolve_uri(value: str, base_prefix: str) -> URIRef:
@@ -297,6 +314,12 @@ def compile_healthdcat_graph(
         g.add((dataset_uri, FOAF.page, d_uri))
         g.add((d_uri, RDF.type, FOAF.Document))
 
+    for ref_url in dict.fromkeys(gov.is_referenced_by):
+        g.add((dataset_uri, DCTERMS.isReferencedBy, URIRef(ref_url)))
+
+    for rel_url in dict.fromkeys(gov.relations):
+        g.add((dataset_uri, DCTERMS.relation, URIRef(rel_url)))
+
     # DPV privacy & legal metadata
     if gov.purpose:
         purp_uri = URIRef(f"{dataset_base}/purpose")
@@ -378,6 +401,14 @@ def compile_healthdcat_graph(
                     RdfLiteral(profile.temporal_end.isoformat(), datatype=XSD.date),
                 )
             )
+        if gov.temporal_resolution:
+            g.add(
+                (
+                    dataset_uri,
+                    DCAT.temporalResolution,
+                    RdfLiteral(gov.temporal_resolution, datatype=XSD.duration),
+                )
+            )
 
     if gov.retention_start or gov.retention_end:
         ret_node = BNode()
@@ -400,13 +431,14 @@ def compile_healthdcat_graph(
                 )
             )
 
-    # CSVW Variables TableGroup from OMOP v5.4 populated tables
+    # CSVW Variables TableGroup from OMOP v5.3 / v5.4 populated tables
     tg_uri = add_omop_csvw_variables(
         g,
         dataset_base,
         profile.populated_tables,
         profile.cdm_source_name,
         lang=lang,
+        cdm_version=profile.cdm_version,
     )
     if tg_uri is not None:
         g.add((dataset_uri, HEALTHDCATAP.hasStructuredData, RdfLiteral(True, datatype=XSD.boolean)))
@@ -440,9 +472,7 @@ def compile_healthdcat_graph(
             g.add((d_uri, ADMS.status, status_uri))
 
         if dist.license:
-            lic_uri = URIRef(dist.license)
-            g.add((d_uri, DCTERMS.license, lic_uri))
-            g.add((lic_uri, RDF.type, DCTERMS.LicenseDocument))
+            _add_license(g, d_uri, dist.license)
 
         if dist.rights_statement:
             r_node = BNode()
@@ -481,18 +511,33 @@ def compile_healthdcat_graph(
         g.add(
             (a_uri, DCATAP.availability, URIRef(f"{EU_AUTH_BASE}/planned-availability/AVAILABLE"))
         )
+        _add_license(g, a_uri, DEFAULT_CC_BY_4_0)
 
     if gov.sample_url:
         s_uri = URIRef(f"{dataset_base}/sample")
         g.add((dataset_uri, ADMS.sample, s_uri))
         g.add((s_uri, RDF.type, DCAT.Distribution))
         g.add((s_uri, DCTERMS.title, RdfLiteral("Synthetic OMOP Sample Distribution", lang="en")))
+        g.add(
+            (
+                s_uri,
+                DCTERMS.description,
+                RdfLiteral(
+                    "Synthetic structural OMOP CDM sample with zero real patient records.",
+                    lang="en",
+                ),
+            )
+        )
         g.add((s_uri, DCAT.accessURL, URIRef(gov.sample_url)))
         for leg in gov.applicable_legislation:
             g.add((s_uri, DCATAP.applicableLegislation, URIRef(leg)))
         parquet_fmt = URIRef(f"{EU_AUTH_BASE}/file-type/PARQUET")
         g.add((s_uri, DCTERMS["format"], parquet_fmt))
         g.add((parquet_fmt, RDF.type, DCTERMS.MediaTypeOrExtent))
+        g.add(
+            (s_uri, DCATAP.availability, URIRef(f"{EU_AUTH_BASE}/planned-availability/AVAILABLE"))
+        )
+        _add_license(g, s_uri, DEFAULT_CC_BY_4_0)
 
     if profile.dqd and (gov.analytics_url or profile.dqd.report_url):
         qa_node = BNode()

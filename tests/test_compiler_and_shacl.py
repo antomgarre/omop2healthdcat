@@ -3,14 +3,17 @@
 from pathlib import Path
 
 from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib.namespace import DCTERMS
 
 from omop2healthdcat.compiler import compile_healthdcat_graph, serialize_graph
 from omop2healthdcat.extractors import extract_from_directory
 from omop2healthdcat.models import GovernanceConfig
+from omop2healthdcat.report import render_audit_report_html, render_audit_report_markdown
 from omop2healthdcat.validator import validate_healthdcat_graph
 
 HEALTHDCATAP = Namespace("http://healthdataportal.eu/ns/health#")
 VCARD = Namespace("http://www.w3.org/2006/vcard/ns#")
+CSVW = Namespace("http://www.w3.org/ns/csvw#")
 
 
 def _load_demo_inputs():
@@ -82,3 +85,28 @@ def test_shacl_validator_catches_real_ehds_violations() -> None:
     g_no_vars.remove((ds_uri, HEALTHDCATAP.hasVariables, None))
     rep_vars = validate_healthdcat_graph(g_no_vars, access_level="non-public")
     assert len(rep_vars.violations) >= 1
+
+
+def test_omop_v53_csvw_schema_selection_and_dpo_audit_reports() -> None:
+    profile, gov = _load_demo_inputs()
+    prof_v53 = profile.model_copy(update={"cdm_version": "5.3.1"})
+    graph_v53 = compile_healthdcat_graph(prof_v53, gov)
+    tg_title = str(
+        next(
+            graph_v53.objects(
+                predicate=DCTERMS.title, subject=next(graph_v53.subjects(predicate=CSVW.table))
+            )
+        )
+    )
+    assert "OMOP CDM v5.3 Variables" in tg_title
+
+    rep = validate_healthdcat_graph(graph_v53)
+    assert rep.violations == []
+
+    md_report = render_audit_report_markdown(prof_v53, gov, rep, len(graph_v53))
+    html_report = render_audit_report_html(prof_v53, gov, rep, len(graph_v53))
+    for doc in (md_report, html_report):
+        assert "device_exposure" in doc
+        assert "14200" in doc
+        assert "14237" not in doc  # raw unrounded count must never leak!
+        assert "PASS" in doc
