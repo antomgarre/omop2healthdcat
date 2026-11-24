@@ -7,7 +7,54 @@ from datetime import UTC, datetime
 
 from .compiler.csvw import get_omop_table_column_counts, resolve_omop_schema_family
 from .models import DatasetProfile, GovernanceConfig, SdcAuditTrace
-from .validator import ValidationReport
+from .validator import ValidationIssue, ValidationReport
+
+_UPSTREAM_EU_PREFIXES = (
+    "http://publications.europa.eu/resource/authority/",
+    "https://hdeu-dcat.data.health.europa.eu/resource/authority/",
+)
+
+_DATASET_WARNING_HINTS: dict[str, str] = {
+    "http://www.w3.org/ns/dqv#hasQualityAnnotation": (
+        "Run OHDSI Data Quality Dashboard (dqdashboard_results table or --dqd-json) "
+        "to attach quality metrics."
+    ),
+    "http://purl.org/dc/terms/isReferencedBy": (
+        "Optional: add DOIs or URLs of peer-reviewed publications describing this cohort."
+    ),
+    "http://purl.org/dc/terms/relation": (
+        "Optional: link related datasets, umbrella cohorts, or companion studies."
+    ),
+    "http://purl.org/dc/terms/source": (
+        "Optional: reference upstream source registries or federated sub-cohorts if applicable."
+    ),
+    "http://www.w3.org/ns/adms#sample": (
+        "Optional: configure sample_url in governance.yaml to link a synthetic OMOP sample."
+    ),
+    "http://healthdataportal.eu/ns/health#analytics": (
+        "Optional: configure analytics_url in governance.yaml to expose an OHDSI ARES/Achilles endpoint."
+    ),
+    "http://xmlns.com/foaf/0.1/page": (
+        "Optional: add documentation_urls in governance.yaml or CDM_SOURCE documentation URI."
+    ),
+    "http://www.w3.org/ns/dcat#landingPage": (
+        "Optional: set landing_page in governance.yaml for the institutional dataset portal."
+    ),
+}
+
+
+def _partition_warnings(
+    warnings: list[ValidationIssue],
+) -> tuple[list[ValidationIssue], list[ValidationIssue]]:
+    """Split SHACL warnings into dataset-level recommendations vs. upstream EU authority notes."""
+    dataset_warnings: list[ValidationIssue] = []
+    upstream_warnings: list[ValidationIssue] = []
+    for w in warnings:
+        if w.focus_node.startswith(_UPSTREAM_EU_PREFIXES):
+            upstream_warnings.append(w)
+        else:
+            dataset_warnings.append(w)
+    return dataset_warnings, upstream_warnings
 
 
 def _audit_trace(profile: DatasetProfile, gov: GovernanceConfig) -> SdcAuditTrace:
@@ -38,6 +85,7 @@ def render_audit_report_markdown(
     table_cols = get_omop_table_column_counts(profile.populated_tables, profile.cdm_version)
     generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     verdict = "PASS" if validation.conforms_mandatory else "FAIL"
+    dataset_warnings, upstream_warnings = _partition_warnings(validation.warnings)
 
     lines: list[str] = [
         f"# EHDS / HealthDCAT-AP Release 8 Audit Report: {profile.cdm_source_name}",
@@ -45,7 +93,11 @@ def render_audit_report_markdown(
         f"- **Generated:** {generated_at}",
         f"- **Compliance Verdict:** **{verdict}** (`HealthData@EU` Release 8 — `{validation.access_level}`)",
         f"- **Mandatory SHACL Violations:** `{len(validation.violations)}`",
-        f"- **Optional SHACL Recommendations (Warnings):** `{len(validation.warnings)}`",
+        (
+            "- **Optional SHACL Recommendations (Warnings):** "
+            f"`{len(dataset_warnings)}` dataset-level, `{len(upstream_warnings)}` "
+            "upstream EU authority notes (no hospital action required)"
+        ),
         f"- **Validation Time / RDF Size:** `{validation.elapsed_ms:.1f} ms` / `{triple_count} triples`",
         "",
         "## 1. Privacy & Statistical Disclosure Control (SDC) Attestation",
@@ -110,11 +162,36 @@ def render_audit_report_markdown(
             "- **Mandatory Rules:** `0` violations — ready for EHDS / HDAB catalogue submission."
         )
 
-    if validation.warnings:
+    if dataset_warnings:
         lines.extend(
-            ["", f"### Optional Recommendations (`sh:Warning`, {len(validation.warnings)})"]
+            [
+                "",
+                f"### Dataset Optional Recommendations (`sh:Warning`, {len(dataset_warnings)})",
+            ]
         )
-        for w in validation.warnings:
+        for w in dataset_warnings:
+            hint = _DATASET_WARNING_HINTS.get(w.path or "")
+            hint_suffix = f" — *{hint}*" if hint else ""
+            lines.append(f"- `{w.focus_node}` [`{w.path}`]: {w.message}{hint_suffix}")
+
+    if upstream_warnings:
+        lines.extend(
+            [
+                "",
+                (
+                    "### Upstream EU Authority Vocabulary Notes "
+                    f"(No Hospital Action Required, {len(upstream_warnings)})"
+                ),
+                "",
+                "> Official European Publications Office SKOS concepts (such as `country/ESP` "
+                "typed as `dct:Location` under DCAT-AP `dct:spatial` range rules) omit "
+                "`dcat:bbox` / `dcat:centroid` geometry triples in upstream DCAT-AP "
+                "`:Location_Shape` (`catalogue/shapes_recommended.ttl`). Do **not** alter official "
+                "EU authority URIs.",
+                "",
+            ]
+        )
+        for w in upstream_warnings:
             lines.append(f"- `{w.focus_node}` [`{w.path}`]: {w.message}")
 
     return "\n".join(lines) + "\n"
@@ -168,11 +245,34 @@ def render_audit_report_html(
     else:
         viol_html = "<p class='ok-note'>0 mandatory SHACL violations detected against HealthDCAT-AP Release 8.</p>"
 
-    warn_items = "".join(
-        f"<li><code>{esc(w.focus_node)}</code> [<code>{esc(w.path or '')}</code>]: {esc(w.message)}</li>"
-        for w in validation.warnings
+    dataset_warnings, upstream_warnings = _partition_warnings(validation.warnings)
+
+    ds_warn_parts: list[str] = []
+    for w in dataset_warnings:
+        hint = _DATASET_WARNING_HINTS.get(w.path or "")
+        hint_html = f" <em>&mdash; {esc(hint)}</em>" if hint else ""
+        ds_warn_parts.append(
+            f"<li><code>{esc(w.focus_node)}</code> [<code>{esc(w.path or '')}</code>]: "
+            f"{esc(w.message)}{hint_html}</li>"
+        )
+    ds_warn_html = (
+        f"<ul>{''.join(ds_warn_parts)}</ul>"
+        if ds_warn_parts
+        else "<p><em>No dataset-level optional warnings.</em></p>"
     )
-    warn_html = f"<ul>{warn_items}</ul>" if warn_items else "<p><em>No warnings.</em></p>"
+
+    upstream_warn_section = ""
+    if upstream_warnings:
+        up_items = "".join(
+            f"<li><code>{esc(w.focus_node)}</code> [<code>{esc(w.path or '')}</code>]: {esc(w.message)}</li>"
+            for w in upstream_warnings
+        )
+        upstream_warn_section = f"""
+  <details>
+    <summary>Upstream EU Authority Notes &mdash; No Hospital Action Required (<code>sh:Warning</code>: {len(upstream_warnings)})</summary>
+    <p class="muted-note">Official European Publications Office SKOS concepts (such as <code>country/ESP</code> typed as <code>dct:Location</code> under DCAT-AP <code>dct:spatial</code> range rules) omit <code>dcat:bbox</code> and <code>dcat:centroid</code> geometry triples in upstream DCAT-AP <code>:Location_Shape</code>. Do <strong>not</strong> alter official EU authority URIs.</p>
+    <ul>{up_items}</ul>
+  </details>"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -192,6 +292,8 @@ def render_audit_report_html(
     code {{ background: #f1f5f9; padding: 0.1rem 0.3rem; border-radius: 4px; font-size: 0.88em; }}
     .ok-note {{ color: #14532d; font-weight: 600; }}
     .warn-list {{ color: #7f1d1d; }}
+    .muted-note {{ color: #475569; font-size: 0.9rem; margin: 0.4rem 0; }}
+    details {{ margin: 0.6rem 0; }}
     footer {{ margin-top: 2rem; font-size: 0.82rem; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 0.75rem; }}
     @media print {{ body {{ margin: 0.5cm; }} }}
   </style>
@@ -246,9 +348,9 @@ def render_audit_report_html(
   <h2>4. SHACL Validation Details</h2>
   {viol_html}
   <details>
-    <summary>Optional Recommendations (<code>sh:Warning</code>: {len(validation.warnings)})</summary>
-    {warn_html}
-  </details>
+    <summary>Dataset Optional Recommendations (<code>sh:Warning</code>: {len(dataset_warnings)})</summary>
+    {ds_warn_html}
+  </details>{upstream_warn_section}
 
   <footer>Generated by <code>omop2healthdcat</code> against European Commission HealthDCAT-AP Release 8 SHACL rules.</footer>
 </body>

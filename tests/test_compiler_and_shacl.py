@@ -110,3 +110,7 @@ def test_omop_v53_csvw_schema_selection_and_dpo_audit_reports() -> None:
         assert "14200" in doc
         assert "14237" not in doc  # raw unrounded count must never leak!
         assert "PASS" in doc
+        assert "Dataset Optional Recommendations" in doc
+        assert "No Hospital Action Required" in doc
+        assert "peer-reviewed publications" in doc
+        assert "country/ESP" in doc
