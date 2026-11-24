@@ -1,0 +1,19 @@
+omop2healthdcat
+Copyright 2026 Antonio Martin Garre
+
+This product includes bundled reference specifications and schemas derived from
+third-party open standards and open-source communities:
+
+1. HealthDCAT-AP (Release 8) SHACL shapes and reference definitions
+   Source: European Commission (DG SANTE / HealthData@EU)
+   Repository: https://code.europa.eu/HealthDataEU/HealthDCAT-AP
+   License: Creative Commons Attribution 4.0 International (CC-BY-4.0)
+
+2. EU Named Authority Lists (SKOS Controlled Vocabularies)
+   Source: Publications Office of the European Union & HealthData@EU
+   Derived into compressed lookup index (`eu_skos_index.json.gz`).
+
+3. OHDSI OMOP Common Data Model v5.4.0 & Achilles Metadata Definitions
+   Source: Observational Health Data Sciences and Informatics (OHDSI)
+   Repositories: https://github.com/OHDSI/CommonDataModel, https://github.com/OHDSI/Achilles
+   License: Apache License 2.0

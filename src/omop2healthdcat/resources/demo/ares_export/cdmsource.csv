@@ -1,0 +1,2 @@
+cdm_source_name,cdm_source_abbreviation,cdm_holder,source_description,source_documentation_reference,cdm_etl_reference,source_release_date,cdm_release_date,cdm_version,vocabulary_version
+"Hospital Universitario Demo OMOP CDM","HOSP_DEMO","Hospital Universitario Demo","Cohorte clínica longitudinal hospitalaria estandarizada a OMOP CDM v5.4 (datos sintéticos de demostración).","https://hospital-demo.example.es/omop/docs","https://github.com/OHDSI/ETL-LambdaBuilder","2026-10-15","2026-11-01","v5.4","v5.0 2026-08-30"

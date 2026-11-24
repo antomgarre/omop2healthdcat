@@ -1,0 +1,75 @@
+dataset_uri_base: "https://datos.salud.gob.es/catalogo/omop"
+identifier_prefix: "urn:omop:es:demo"
+default_lang: "es"
+access_rights: "NON_PUBLIC"
+languages:
+  - "SPA"
+  - "ENG"
+spatial:
+  - "ESP"
+applicable_legislation:
+  - "http://data.europa.eu/eli/reg/2025/327/oj"
+health_categories:
+  - "EHRS"
+health_themes:
+  - "HEALTH_SYSTEMS"
+  - "NONCOMMUNICABLE_DISEASES"
+accrual_periodicity: "MONTHLY"
+
+publisher:
+  name: "Hospital Universitario Demo (Madrid)"
+  publisher_type: "inpatient-institute"
+  email: "omop-data@hospital-demo.example.es"
+  contact_page: "https://hospital-demo.example.es/investigacion"
+  description: "Unidad de Ciencia de Datos Clínicos y Estandarización OMOP."
+
+custodian:
+  name: "Servicio de Salud Autonómico"
+  publisher_type: "regional-authority"
+  email: "custodia@salud.example.es"
+  contact_page: "https://salud.example.es/"
+
+hdab:
+  name: "Espacio Nacional de Datos de Salud (ENDS) - HDAB Demo"
+  publisher_type: "national-authority"
+  email: "hdab@ends.example.es"
+  contact_page: "https://ends.gob.es/"
+
+contact_point:
+  fn: "Oficina Técnica OMOP / EHDS"
+  email: "omop-tech@hospital-demo.example.es"
+  url: "https://hospital-demo.example.es/omop"
+
+provenance_note: "Datos seudonimizados en origen y transformados mediante pipeline ETL OHDSI"
+purpose: "Investigación observacional y generación de Real-World Evidence (RWE) previa autorización HDAB."
+legal_basis_description: "Uso secundario conforme al Capítulo IV del Reglamento (UE) 2025/327 (EHDS) y RGPD Art. 9(2)(j)."
+population_coverage: "Población atendida en atención especializada y hospitalización en el área sanitaria de referencia."
+keywords:
+  - "EHDS"
+  - "Real-World Data"
+landing_page: "https://hospital-demo.example.es/omop"
+documentation_urls:
+  - "https://ohdsi.github.io/CommonDataModel/cdm54.html"
+retention_start: 2016-01-01
+retention_end: 2036-12-31
+
+distributions:
+  - title: "Acceso en Entorno de Procesamiento Seguro (SPE)"
+    description: "Ejecución federada OHDSI Strategus / HADES en SPE sujeta a Data Permit emitido por el HDAB."
+    access_url: "https://ends.gob.es/solicitud-acceso"
+    format: "SQL"
+    availability: "AVAILABLE"
+    status: "COMPLETED"
+    license: "http://publications.europa.eu/resource/authority/licence/CC_BY_4_0"
+    rights_statement: "Acceso restringido a proyectos aprobados por el HDAB competente bajo Reglamento (UE) 2025/327."
+
+analytics_url: "https://hospital-demo.example.es/omop/ares/dq-result.json"
+sample_url: "https://github.com/OHDSI/Eunomia"
+
+sdc:
+  min_cell_count: 10
+  person_rounding: 100
+  record_rounding: 1000
+  age_lower_percentile: 0.10
+  age_upper_percentile: 0.90
+  temporal_granularity: "month"

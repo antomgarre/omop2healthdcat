@@ -1,0 +1,144 @@
+"""Canonical Pydantic models for Governance configuration and Layer-1 DatasetProfile."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, model_validator
+
+
+class SdcConfig(BaseModel):
+    """Statistical Disclosure Control (SDC) policy applied during extraction."""
+
+    min_cell_count: int = Field(default=10, ge=1)
+    person_rounding: int = Field(default=100, ge=1)
+    record_rounding: int = Field(default=1000, ge=1)
+    age_lower_percentile: float = Field(default=0.10, ge=0.0, lt=0.5)
+    age_upper_percentile: float = Field(default=0.90, gt=0.5, le=1.0)
+    temporal_granularity: Literal["month", "year"] = "month"
+
+
+class AgentConfig(BaseModel):
+    """Organization/Agent metadata used for publisher, custodian, and HDAB."""
+
+    name: str
+    publisher_type: str = "inpatient-institute"
+    email: str | None = None
+    contact_page: str | None = None
+    description: str | None = None
+
+    @model_validator(mode="after")
+    def _check_contact(self) -> AgentConfig:
+        if not self.email and not self.contact_page:
+            raise ValueError(
+                f"Agent '{self.name}' must provide at least one of 'email' or 'contact_page'."
+            )
+        return self
+
+
+class ContactVCardConfig(BaseModel):
+    """Dataset technical contact point (mapped to vcard:Kind)."""
+
+    fn: str
+    email: str | None = None
+    url: str | None = None
+
+    @model_validator(mode="after")
+    def _check_vcard_channel(self) -> ContactVCardConfig:
+        if not self.email and not self.url:
+            raise ValueError("ContactVCardConfig must provide at least one of 'email' or 'url'.")
+        return self
+
+
+class DistributionConfig(BaseModel):
+    """Access distribution (HDAB portal, SPE endpoint, or EDC Data Asset URL)."""
+
+    title: str
+    description: str
+    access_url: str
+    format: str = "SQL"
+    availability: str = "AVAILABLE"
+    status: str | None = "COMPLETED"
+    license: str | None = "http://publications.europa.eu/resource/authority/licence/CC_BY_4_0"
+    rights_statement: str | None = None
+
+
+class GovernanceConfig(BaseModel):
+    """Institutional, legal, and EHDS governance metadata provided via YAML."""
+
+    dataset_uri_base: str
+    identifier_prefix: str = "urn:omop"
+    languages: list[str] = Field(default_factory=lambda: ["ENG"])
+    spatial: list[str] = Field(default_factory=list)
+    access_rights: Literal["NON_PUBLIC", "RESTRICTED", "PUBLIC"] = "NON_PUBLIC"
+    applicable_legislation: list[str] = Field(
+        default_factory=lambda: ["http://data.europa.eu/eli/reg/2025/327/oj"]
+    )
+    health_categories: list[str] = Field(default_factory=lambda: ["EHRS"])
+    health_themes: list[str] = Field(default_factory=lambda: ["HEALTH_SYSTEMS"])
+    publisher: AgentConfig
+    custodian: AgentConfig | None = None
+    hdab: AgentConfig
+    contact_point: ContactVCardConfig
+    provenance_note: str | None = None
+    purpose: str | None = None
+    legal_basis_description: str | None = None
+    population_coverage: str | None = None
+    keywords: list[str] = Field(default_factory=list)
+    accrual_periodicity: str = "MONTHLY"
+    documentation_urls: list[str] = Field(default_factory=list)
+    landing_page: str | None = None
+    retention_start: date | None = None
+    retention_end: date | None = None
+    distributions: list[DistributionConfig] = Field(min_length=1)
+    analytics_url: str | None = None
+    sample_url: str | None = None
+    default_lang: str = "en"
+    sdc: SdcConfig = Field(default_factory=SdcConfig)
+
+    @classmethod
+    def from_yaml(cls, path: Path) -> GovernanceConfig:
+        """Load and validate governance configuration from a YAML file."""
+        with path.open(encoding="utf-8") as fp:
+            raw = yaml.safe_load(fp) or {}
+        return cls.model_validate(raw)
+
+
+class DqdSummary(BaseModel):
+    """Summary extracted from OHDSI Data Quality Dashboard (dq-result.json)."""
+
+    pct_passed: float | None = None
+    total_checks: int | None = None
+    passed_checks: int | None = None
+    failed_checks: int | None = None
+    dqd_version: str | None = None
+    report_url: str | None = None
+
+
+class DatasetProfile(BaseModel):
+    """Canonical Layer-1 Intermediate Representation extracted from OMOP + Achilles + DQD."""
+
+    cdm_source_name: str
+    cdm_source_abbreviation: str
+    cdm_holder: str | None = None
+    source_description: str | None = None
+    cdm_etl_reference: str | None = None
+    source_documentation_reference: str | None = None
+    source_release_date: date | None = None
+    cdm_release_date: date | None = None
+    cdm_version: str = "5.4"
+    vocabulary_version: str | None = None
+    number_of_unique_individuals: int | None = None
+    number_of_records: int | None = None
+    min_typical_age: int | None = None
+    max_typical_age: int | None = None
+    temporal_start: date | None = None
+    temporal_end: date | None = None
+    coding_systems: list[str] = Field(default_factory=list)
+    populated_tables: list[str] = Field(default_factory=list)
+    personal_data_types: list[str] = Field(default_factory=list)
+    clinical_domains: list[str] = Field(default_factory=list)
+    dqd: DqdSummary | None = None

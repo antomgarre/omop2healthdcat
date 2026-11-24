@@ -1,0 +1,16 @@
+{
+  "Metadata": {
+    "cdmSourceName": "Hospital Universitario Demo OMOP CDM",
+    "cdmSourceAbbreviation": "HOSP_DEMO",
+    "cdmReleaseDate": "2026-11-01",
+    "cdmVersion": "v5.4",
+    "vocabularyVersion": "v5.0 2026-08-30",
+    "dqdVersion": "2.6.0"
+  },
+  "Overview": {
+    "countTotal": 3100,
+    "countPassed": 3051,
+    "countOverallFailed": 49,
+    "percentPassed": 98.42
+  }
+}
