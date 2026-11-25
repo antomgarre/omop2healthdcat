@@ -97,6 +97,8 @@ omop2healthdcat validate ./out/dataset.ttl
 
 Access level (`non-public`, `restricted`, or `public`) is auto-detected from `dct:accessRights`, or can be forced via `--access-level`.
 
+See [docs/SHACL_COMPATIBILITY_NOTES.md](docs/SHACL_COMPATIBILITY_NOTES.md) for technical notes on Release 8 SHACL and EU ITB validator compatibility.
+
 ---
 
 ## Development & Tests
