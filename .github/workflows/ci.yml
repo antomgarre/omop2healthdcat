@@ -39,6 +39,9 @@ jobs:
       - name: Lint with Ruff
         run: ruff check src tests scripts
 
+      - name: Type check with Mypy
+        run: mypy src tests scripts
+
       - name: Run test suite
         run: pytest -v
 
@@ -46,3 +49,42 @@ jobs:
         run: |
           omop2healthdcat demo --output-dir ./ci_demo_out
           omop2healthdcat validate ./ci_demo_out/dataset.ttl
+
+  postgres-integration:
+    name: PostgreSQL 16 Read-Only Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: omop_test
+          POSTGRES_PASSWORD: omop_test_password
+          POSTGRES_DB: omop_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U omop_test -d omop_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package with PostgreSQL driver
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[postgres,dev]"
+
+      - name: Run multi-schema PostgreSQL read-only integration test
+        env:
+          OMOP2HEALTHDCAT_TEST_PG_URL: postgresql+psycopg://omop_test:omop_test_password@127.0.0.1:5432/omop_test
+        run: |
+          pytest -v -k "postgres_multischema" -rs

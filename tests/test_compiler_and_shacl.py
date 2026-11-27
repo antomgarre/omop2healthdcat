@@ -11,16 +11,17 @@ from rdflib.namespace import DCAT, DCTERMS, PROV
 
 from omop2healthdcat.compiler import compile_healthdcat_graph, serialize_graph
 from omop2healthdcat.extractors import extract_from_directory
-from omop2healthdcat.models import GovernanceConfig
+from omop2healthdcat.models import DatasetProfile, GovernanceConfig
 from omop2healthdcat.report import render_audit_report_html, render_audit_report_markdown
 from omop2healthdcat.validator import validate_healthdcat_graph
 
 HEALTHDCATAP = Namespace("http://healthdataportal.eu/ns/health#")
+DPV = Namespace("https://w3id.org/dpv#")
 VCARD = Namespace("http://www.w3.org/2006/vcard/ns#")
 CSVW = Namespace("http://www.w3.org/ns/csvw#")
 
 
-def _load_demo_inputs():
+def _load_demo_inputs() -> tuple[DatasetProfile, GovernanceConfig]:
     root = Path(__file__).resolve().parent.parent / "examples"
     gov = GovernanceConfig.from_yaml(root / "governance.hospital-es.yaml")
     profile = extract_from_directory(root / "demo_ares_export", gov.sdc)
@@ -84,11 +85,13 @@ def test_shacl_validator_catches_real_ehds_violations() -> None:
     rep_vcard = validate_healthdcat_graph(g_bad_vcard, access_level="non-public")
     assert len(rep_vcard.violations) >= 1
 
-    # 4. Conditional rule pitfall test: hasStructuredData=true without hasVariables MUST fail!
+    # 4. Conditional rule pitfall test: hasStructuredData=true without hasVariables MUST fail
+    #    with a SINGLE clean violation carrying DG SANTE's official message (no sh:node duplicate).
     g_no_vars = compile_healthdcat_graph(profile, gov)
     g_no_vars.remove((ds_uri, HEALTHDCATAP.hasVariables, None))
     rep_vars = validate_healthdcat_graph(g_no_vars, access_level="non-public")
-    assert len(rep_vars.violations) >= 1
+    assert len(rep_vars.violations) == 1
+    assert "hasVariables" in rep_vars.violations[0].message
 
 
 def test_omop_v53_csvw_schema_selection_and_dpo_audit_reports() -> None:
@@ -219,3 +222,51 @@ def test_demo_fixtures_rfc2606_hygiene_and_sources_lock_parity() -> None:
         if p.is_file() and p.name != "SOURCES_LOCK.json"
     }
     assert recorded == actual
+
+
+def test_multilingual_titles_descriptions_purpose_and_population_coverage() -> None:
+    profile, base_gov = _load_demo_inputs()
+    gov = base_gov.model_copy(
+        update={
+            "title": {
+                "es": "Cohorte Clínica OMOP Hospital Demo",
+                "en": "Demo Hospital OMOP Clinical Cohort",
+            },
+            "description": {
+                "es": "Conjunto de datos clínicos observacionales estandarizado a OMOP CDM v5.4.",
+                "en": "Observational clinical dataset standardized to OMOP CDM v5.4.",
+            },
+            "purpose": {
+                "es": "Investigación clínica observacional bajo el Reglamento EHDS.",
+                "en": "Observational clinical research under the EHDS Regulation.",
+            },
+            "population_coverage": {
+                "es": "Población atendida en el área sanitaria metropolitana.",
+                "en": "Catchment population of the metropolitan health area.",
+            },
+        }
+    )
+
+    graph = compile_healthdcat_graph(profile, gov, include_catalog=False)
+    rep = validate_healthdcat_graph(graph)
+    assert rep.violations == []
+
+    ds_uri = next(iter(graph.subjects(predicate=HEALTHDCATAP.hdab)))
+    titles = {(lit.language, str(lit)) for lit in graph.objects(ds_uri, DCTERMS.title)}  # type: ignore[attr-defined]
+    assert titles == {
+        ("es", "Cohorte Clínica OMOP Hospital Demo"),
+        ("en", "Demo Hospital OMOP Clinical Cohort"),
+    }
+    pop_cov = {
+        (lit.language, str(lit))  # type: ignore[attr-defined]
+        for lit in graph.objects(ds_uri, HEALTHDCATAP.populationCoverage)
+    }
+    assert ("es", "Población atendida en el área sanitaria metropolitana.") in pop_cov
+    assert ("en", "Catchment population of the metropolitan health area.") in pop_cov
+
+    purp_uri = next(iter(graph.objects(ds_uri, DPV.hasPurpose)))
+    purp_descs = {(lit.language, str(lit)) for lit in graph.objects(purp_uri, DCTERMS.description)}  # type: ignore[attr-defined]
+    assert len(purp_descs) == 2
+
+    md_report = render_audit_report_markdown(profile, gov, rep, len(graph))
+    assert "Cohorte Clínica OMOP Hospital Demo" in md_report

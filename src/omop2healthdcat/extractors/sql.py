@@ -10,7 +10,7 @@ from typing import Any
 
 import duckdb
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Connection, Engine, make_url
 
 from ..models import DatasetProfile, DqdSummary, SdcConfig
 from ._common import (
@@ -63,13 +63,12 @@ class _SqlAdapter:
 
     def __init__(self, db_url: str) -> None:
         self._is_duckdb = _is_duckdb_url(db_url)
+        self._duck_conn: Any = None
+        self._engine: Engine | None = None
+        self._sa_conn: Connection | None = None
         if self._is_duckdb:
             self._duck_conn = duckdb.connect(_resolve_duckdb_path(db_url), read_only=True)
-            self._engine = None
-            self._sa_conn = None
             return
-
-        self._duck_conn = None
         parsed_url = make_url(db_url)
         backend = parsed_url.get_backend_name()
 

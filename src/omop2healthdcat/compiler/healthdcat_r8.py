@@ -10,7 +10,13 @@ from rdflib import Literal as RdfLiteral
 from rdflib.namespace import DCAT, DCTERMS, FOAF, PROV, RDF, RDFS, SKOS, XSD
 
 from ..extractors._common import apply_governance_to_profile
-from ..models import AgentConfig, DatasetProfile, GovernanceConfig
+from ..models import (
+    AgentConfig,
+    DatasetProfile,
+    GovernanceConfig,
+    LocalizedText,
+    resolve_primary_text,
+)
 from .csvw import add_omop_csvw_variables
 
 ADMS = Namespace("http://www.w3.org/ns/adms#")
@@ -58,6 +64,21 @@ def _resolve_uri(value: str, base_prefix: str) -> URIRef:
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip().lower()).strip("-")
     return slug or "dataset"
+
+
+def _add_localized_literals(
+    graph: Graph,
+    subj: URIRef | BNode,
+    pred: URIRef,
+    value: LocalizedText,
+    default_lang: str,
+) -> None:
+    """Emit either a single `@default_lang` literal or one `rdf:langString` per language tag."""
+    if isinstance(value, str):
+        graph.add((subj, pred, RdfLiteral(value, lang=default_lang)))
+        return
+    for lang_tag, text_val in value.items():
+        graph.add((subj, pred, RdfLiteral(text_val, lang=lang_tag.strip())))
 
 
 def _add_health_agent(graph: Graph, node_uri: URIRef, agent: AgentConfig, lang: str) -> None:
@@ -171,14 +192,20 @@ def compile_healthdcat_graph(
 
     # Core dcat:Dataset
     g.add((dataset_uri, RDF.type, DCAT.Dataset))
-    g.add((dataset_uri, DCTERMS.title, RdfLiteral(profile.cdm_source_name, lang=lang)))
+    if gov.title is not None:
+        _add_localized_literals(g, dataset_uri, DCTERMS.title, gov.title, lang)
+    else:
+        g.add((dataset_uri, DCTERMS.title, RdfLiteral(profile.cdm_source_name, lang=lang)))
 
-    description = profile.source_description or (
-        f"Observational clinical dataset standardized to OHDSI OMOP CDM v{profile.cdm_version}"
-        + (f" ({profile.vocabulary_version})" if profile.vocabulary_version else "")
-        + "."
-    )
-    g.add((dataset_uri, DCTERMS.description, RdfLiteral(description, lang=lang)))
+    if gov.description is not None:
+        _add_localized_literals(g, dataset_uri, DCTERMS.description, gov.description, lang)
+    else:
+        description = profile.source_description or (
+            f"Observational clinical dataset standardized to OHDSI OMOP CDM v{profile.cdm_version}"
+            + (f" ({profile.vocabulary_version})" if profile.vocabulary_version else "")
+            + "."
+        )
+        g.add((dataset_uri, DCTERMS.description, RdfLiteral(description, lang=lang)))
 
     release_tag = (
         gov.dataset_version
@@ -343,7 +370,7 @@ def compile_healthdcat_graph(
         purp_uri = URIRef(f"{dataset_base}/purpose")
         g.add((dataset_uri, DPV.hasPurpose, purp_uri))
         g.add((purp_uri, RDF.type, DPV.Purpose))
-        g.add((purp_uri, DCTERMS.description, RdfLiteral(gov.purpose, lang=lang)))
+        _add_localized_literals(g, purp_uri, DCTERMS.description, gov.purpose, lang)
 
     if gov.legal_basis_description:
         lb_uri = BNode()
@@ -357,12 +384,8 @@ def compile_healthdcat_graph(
         g.add((pd_uri, RDF.type, DPV.PersonalData))
 
     if gov.population_coverage:
-        g.add(
-            (
-                dataset_uri,
-                HEALTHDCATAP.populationCoverage,
-                RdfLiteral(gov.population_coverage, lang=lang),
-            )
+        _add_localized_literals(
+            g, dataset_uri, HEALTHDCATAP.populationCoverage, gov.population_coverage, lang
         )
 
     # Privacy-sanitized Achilles quantitative counts & typical age bounds
@@ -450,11 +473,12 @@ def compile_healthdcat_graph(
             )
 
     # CSVW Variables TableGroup from OMOP v5.3 / v5.4 populated tables
+    primary_title = resolve_primary_text(gov.title, lang, fallback=profile.cdm_source_name)
     tg_uri = add_omop_csvw_variables(
         g,
         dataset_base,
         profile.populated_tables,
-        profile.cdm_source_name,
+        primary_title,
         lang=lang,
         cdm_version=profile.cdm_version,
     )

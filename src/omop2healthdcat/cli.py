@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.resources as pkg_resources
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 import typer
 import yaml
@@ -17,9 +17,9 @@ from . import __version__
 from .compiler import compile_healthdcat_graph, serialize_graph
 from .extractors import extract_from_directory, extract_from_sql
 from .extractors._common import apply_governance_to_profile
-from .models import GovernanceConfig
+from .models import DatasetProfile, GovernanceConfig
 from .report import render_audit_report_html, render_audit_report_markdown
-from .validator import AccessLevel, validate_healthdcat_graph
+from .validator import AccessLevel, ValidationReport, validate_healthdcat_graph
 from .vocab_explorer import list_schemes, search_concepts
 
 app = typer.Typer(
@@ -68,9 +68,9 @@ def _print_validation_summary(
 def _write_dpo_report(
     report_path: Path,
     *,
-    profile,
+    profile: DatasetProfile,
     gov: GovernanceConfig,
-    validation_report,
+    validation_report: ValidationReport,
     triple_count: int,
 ) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -81,16 +81,27 @@ def _write_dpo_report(
     report_path.write_text(content, encoding="utf-8")
 
 
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"omop2healthdcat {__version__}")
+        raise typer.Exit(code=0)
+
+
 @app.callback()
 def main(
     version: Annotated[
         bool,
-        typer.Option("--version", "-V", help="Show version and exit.", is_eager=True),
+        typer.Option(
+            "--version",
+            "-V",
+            help="Show version and exit.",
+            callback=_version_callback,
+            is_eager=True,
+        ),
     ] = False,
 ) -> None:
-    if version:
-        typer.echo(f"omop2healthdcat {__version__}")
-        raise typer.Exit(code=0)
+    """OMOP CDM / Achilles / ARES to EHDS HealthDCAT-AP Release 8 CLI."""
+    _ = version
 
 
 @app.command()
@@ -383,10 +394,18 @@ def init(
         default_country = typer.prompt("Country code (EU NAL)", default=default_country).upper()
         default_hdab_name = typer.prompt("HDAB authority name", default=default_hdab_name)
         default_hdab_email = typer.prompt("HDAB contact email", default=default_hdab_email)
-        access_rights = typer.prompt(
-            "Access rights (NON_PUBLIC / RESTRICTED / PUBLIC)",
-            default=access_rights,
-        )  # type: ignore[assignment]
+        prompted_ar = (
+            typer.prompt(
+                "Access rights (NON_PUBLIC / RESTRICTED / PUBLIC)",
+                default=access_rights,
+            )
+            .strip()
+            .upper()
+        )
+        if prompted_ar not in {"NON_PUBLIC", "RESTRICTED", "PUBLIC"}:
+            err_console.print(f"[red]Error:[/red] Invalid access_rights: {prompted_ar}")
+            raise typer.Exit(code=2)
+        access_rights = cast(Literal["NON_PUBLIC", "RESTRICTED", "PUBLIC"], prompted_ar)
 
     langs = ["SPA", "ENG"] if default_lang_code == "SPA" else [default_lang_code]
     payload: dict[str, object] = {

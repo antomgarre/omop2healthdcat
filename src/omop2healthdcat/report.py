@@ -7,7 +7,13 @@ from datetime import UTC, datetime
 
 from .compiler.csvw import get_omop_table_column_counts, resolve_omop_schema_family
 from .extractors._common import apply_governance_to_profile
-from .models import CountStatus, DatasetProfile, GovernanceConfig, SdcAuditTrace
+from .models import (
+    CountStatus,
+    DatasetProfile,
+    GovernanceConfig,
+    SdcAuditTrace,
+    resolve_primary_text,
+)
 from .validator import ValidationIssue, ValidationReport
 
 _UPSTREAM_EU_PREFIXES = (
@@ -88,6 +94,9 @@ def render_audit_report_markdown(
 ) -> str:
     """Render a clear, non-disclosive Markdown audit report for DPO sign-off."""
     profile = apply_governance_to_profile(profile, gov)
+    display_title = resolve_primary_text(
+        gov.title, gov.default_lang, fallback=profile.cdm_source_name
+    )
     audit = _audit_trace(profile, gov)
     schema_family = resolve_omop_schema_family(profile.cdm_version)
     table_cols = get_omop_table_column_counts(profile.populated_tables, profile.cdm_version)
@@ -96,7 +105,7 @@ def render_audit_report_markdown(
     dataset_warnings, upstream_warnings = _partition_warnings(validation.warnings)
 
     lines: list[str] = [
-        f"# EHDS / HealthDCAT-AP Release 8 Audit Report: {profile.cdm_source_name}",
+        f"# EHDS / HealthDCAT-AP Release 8 Audit Report: {display_title}",
         "",
         f"- **Generated:** {generated_at}",
         f"- **Compliance Verdict:** **{verdict}** (`HealthData@EU` Release 8 — `{validation.access_level}`)",
@@ -128,7 +137,7 @@ def render_audit_report_markdown(
         "",
         "| HealthDCAT-AP Field | Published Value |",
         "| :--- | :--- |",
-        f"| Dataset Title (`dct:title`) | {profile.cdm_source_name} |",
+        f"| Dataset Title (`dct:title`) | {display_title} |",
         f"| Access Rights (`dct:accessRights`) | `{gov.access_rights}` |",
         f"| OMOP CDM / Vocabulary | `v{profile.cdm_version}` (CSVW schema `v{schema_family}`) / `{profile.vocabulary_version or 'N/A'}` |",
         f"| Applicable Legislation | {', '.join(gov.applicable_legislation)} |",
@@ -220,6 +229,9 @@ def render_audit_report_html(
     """Render a self-contained print-ready HTML audit report for DPO / Ethics review."""
     esc = html.escape
     profile = apply_governance_to_profile(profile, gov)
+    display_title = resolve_primary_text(
+        gov.title, gov.default_lang, fallback=profile.cdm_source_name
+    )
     audit = _audit_trace(profile, gov)
     schema_family = resolve_omop_schema_family(profile.cdm_version)
     table_cols = get_omop_table_column_counts(profile.populated_tables, profile.cdm_version)
@@ -311,7 +323,7 @@ def render_audit_report_html(
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>EHDS DPO Audit Report — {esc(profile.cdm_source_name)}</title>
+  <title>EHDS DPO Audit Report — {esc(display_title)}</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; color: #1e293b; max-width: 960px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.5; }}
     header {{ border-bottom: 2px solid #cbd5e1; padding-bottom: 1rem; margin-bottom: 1.5rem; display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }}
@@ -335,7 +347,7 @@ def render_audit_report_html(
   <header>
     <div>
       <h1>EHDS / HealthDCAT-AP Release 8 DPO Audit Report</h1>
-      <div><strong>{esc(profile.cdm_source_name)}</strong> &middot; Profile: <code>{esc(validation.access_level)}</code> &middot; {esc(generated_at)}</div>
+      <div><strong>{esc(display_title)}</strong> &middot; Profile: <code>{esc(validation.access_level)}</code> &middot; {esc(generated_at)}</div>
     </div>
     <div class="badge">{esc(badge_txt)}</div>
   </header>
@@ -361,7 +373,7 @@ def render_audit_report_html(
     <tr><th>OMOP CDM / Vocabulary</th><td>v{esc(profile.cdm_version)} (CSVW v{esc(schema_family)}) / {esc(profile.vocabulary_version or "N/A")}</td></tr>
     <tr><th>Applicable Legislation</th><td>{esc(", ".join(gov.applicable_legislation))}</td></tr>
     <tr><th>Health Categories (EHDS Art. 51)</th><td>{esc(", ".join(gov.health_categories))}</td></tr>
-    <tr><th>Publisher</th><td>{esc(gov.publisher.name)} (<code>{esc(gov.publisher.publisher_type)}</code>)</td></tr>
+    <tr><th>Publisher</th><td>{esc(gov.publisher.name)} (<code>{esc(gov.publisher.publisher_type or "")}</code>)</td></tr>
     <tr><th>Custodian</th><td>{esc(gov.custodian.name) if gov.custodian else "N/A"}</td></tr>
     <tr><th>HDAB</th><td>{esc(gov.hdab.name)}</td></tr>
     <tr><th>Contact Point</th><td>{esc(gov.contact_point.fn)} ({esc(gov.contact_point.email or gov.contact_point.url or "")})</td></tr>

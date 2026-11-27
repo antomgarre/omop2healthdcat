@@ -8,7 +8,7 @@ import json
 import time
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, TypedDict, cast
 
 from pyshacl import validate
 from rdflib import Graph, URIRef
@@ -16,6 +16,14 @@ from rdflib import Literal as RdfLiteral
 from rdflib.namespace import DCTERMS, RDF, SH, SKOS
 
 AccessLevel = Literal["non-public", "restricted", "public"]
+
+
+class SkosConceptEntry(TypedDict):
+    """Typed structure of each entry in `resources/eu_skos_index.json.gz`."""
+
+    types: list[str]
+    schemes: list[str]
+    label: str
 
 
 @dataclass(frozen=True)
@@ -41,10 +49,10 @@ class ValidationReport:
 
 
 @lru_cache(maxsize=1)
-def _load_eu_skos_index() -> dict[str, dict[str, object]]:
+def _load_eu_skos_index() -> dict[str, SkosConceptEntry]:
     res = pkg_resources.files("omop2healthdcat").joinpath("resources/eu_skos_index.json.gz")
     with res.open("rb") as raw_fp, gzip.open(raw_fp, "rt", encoding="utf-8") as fp:
-        return json.load(fp)
+        return cast(dict[str, SkosConceptEntry], json.load(fp))
 
 
 @lru_cache(maxsize=3)
@@ -64,15 +72,24 @@ def _load_shacl_graph(access_level: AccessLevel) -> Graph:
     ]
     shacl_g = Graph()
     for rel in rel_files:
-        with base.joinpath(rel).open("rb") as fp:
-            shacl_g.parse(file=fp, format="turtle")
+        shacl_g.parse(data=base.joinpath(rel).read_text(encoding="utf-8"), format="turtle")
 
     # DG SANTE Release 8 attaches [ sh:or (...) ] directly under sh:property without sh:path.
-    # Rewriting to sh:node preserves exact logical semantics and avoids pySHACL RuntimeError.
+    # Promoting that blank node to a sibling sh:NodeShape inheriting the parent's sh:target*
+    # preserves the exact official sh:message without emitting a duplicate sh:node wrapper error.
+    target_preds = (SH.targetClass, SH.targetNode, SH.targetSubjectsOf, SH.targetObjectsOf)
     for subj, _, obj in list(shacl_g.triples((None, SH.property, None))):
         if (obj, SH.path, None) not in shacl_g:
             shacl_g.remove((subj, SH.property, obj))
-            shacl_g.add((subj, SH.node, obj))
+            inherited_targets = [
+                (tp, tv) for tp in target_preds for tv in shacl_g.objects(subj, tp)
+            ]
+            if inherited_targets:
+                shacl_g.add((obj, RDF.type, SH.NodeShape))
+                for tp, tv in inherited_targets:
+                    shacl_g.add((obj, tp, tv))
+            else:
+                shacl_g.add((subj, SH.node, obj))
 
     return shacl_g
 
@@ -103,11 +120,11 @@ def _augment_with_referenced_skos(data_graph: Graph) -> Graph:
         meta = skos_index.get(str(obj))
         if not meta:
             continue
-        for t_uri in meta.get("types", []):  # type: ignore[union-attr]
+        for t_uri in meta["types"]:
             working.add((obj, RDF.type, URIRef(t_uri)))
-        label = str(meta.get("label") or str(obj).rsplit("/", 1)[-1])
+        label = meta["label"] or str(obj).rsplit("/", 1)[-1]
         working.add((obj, SKOS.prefLabel, RdfLiteral(label, lang="en")))
-        for sch in meta.get("schemes", []):  # type: ignore[union-attr]
+        for sch in meta["schemes"]:
             sch_ref = URIRef(sch)
             working.add((obj, SKOS.inScheme, sch_ref))
             working.add((sch_ref, RDF.type, SKOS.ConceptScheme))

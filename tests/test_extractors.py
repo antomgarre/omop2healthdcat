@@ -1,15 +1,18 @@
 """Tests for directory (Achilles CSV + pure ARES) and SQL (SQLite + DuckDB) extractors."""
 
 import json
+import os
 import sqlite3
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
 from rdflib import Namespace
-from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from omop2healthdcat.compiler import compile_healthdcat_graph
 from omop2healthdcat.extractors import extract_from_directory, extract_from_sql
@@ -180,7 +183,7 @@ def test_aggregate_before_sdc_suppression_and_source_concept_vocabularies(tmp_pa
     assert "ORPHACODE" not in codes  # rare (< 10) concept vocabulary must NOT leak!
 
 
-def _seed_sql_tables(exec_fn) -> None:
+def _seed_sql_tables(exec_fn: Callable[[str], Any]) -> None:
     exec_fn(
         "CREATE TABLE cdm_source ("
         "cdm_source_name TEXT, cdm_source_abbreviation TEXT, cdm_holder TEXT, "
@@ -367,3 +370,105 @@ def test_sql_identifier_validation_readonly_session_and_optional_warnings(tmp_pa
         conn.commit()
     with pytest.raises(OperationalError):
         extract_from_sql(f"sqlite:///{empty_sqlite}", SdcConfig())
+
+
+def test_postgres_multischema_and_readonly_enforcement() -> None:
+    pg_url = os.environ.get("OMOP2HEALTHDCAT_TEST_PG_URL")
+    if not pg_url:
+        pytest.skip("Set OMOP2HEALTHDCAT_TEST_PG_URL to run PostgreSQL integration test.")
+
+    admin_engine = create_engine(pg_url)
+    with admin_engine.begin() as conn:
+        for sch in ("omop_test_cdm", "omop_test_results", "omop_test_vocab"):
+            conn.execute(text(f"DROP SCHEMA IF EXISTS {sch} CASCADE"))
+            conn.execute(text(f"CREATE SCHEMA {sch}"))
+
+        conn.execute(
+            text(
+                "CREATE TABLE omop_test_cdm.cdm_source ("
+                "cdm_source_name TEXT, cdm_source_abbreviation TEXT, "
+                "cdm_version TEXT, vocabulary_version TEXT)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO omop_test_cdm.cdm_source VALUES "
+                "('PostgreSQL Multi-Schema OMOP', 'PG_NODE', '5.4', 'v5.0 2026')"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE omop_test_results.achilles_results ("
+                "analysis_id INTEGER, stratum_1 TEXT, stratum_3 TEXT, count_value BIGINT)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO omop_test_results.achilles_results VALUES "
+                "(1, '', '', 1840), "
+                "(111, '202001', '', 95), "
+                "(112, '202611', '', 140), "
+                "(401, '201826', '', 6200), "
+                "(425, '70001', '', 310), "
+                "(2101, '999', '', -5)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE TABLE omop_test_results.achilles_results_dist ("
+                "analysis_id INTEGER, count_value BIGINT, "
+                "p10_value DOUBLE PRECISION, p90_value DOUBLE PRECISION)"
+            )
+        )
+        conn.execute(
+            text("INSERT INTO omop_test_results.achilles_results_dist VALUES (103, 1840, 24, 79)")
+        )
+        conn.execute(
+            text("CREATE TABLE omop_test_vocab.concept (concept_id INTEGER, vocabulary_id TEXT)")
+        )
+        conn.execute(
+            text(
+                "INSERT INTO omop_test_vocab.concept VALUES (201826, 'SNOMED'), (70001, 'ICD10ES')"
+            )
+        )
+    admin_engine.dispose()
+
+    try:
+        # 1. Verify PostgreSQL session-level READ ONLY enforcement blocks any write attempt
+        with _SqlAdapter(pg_url) as ro_db:
+            assert ro_db._sa_conn is not None
+            with pytest.raises(DBAPIError):
+                ro_db._sa_conn.execute(text("CREATE TABLE omop_test_cdm.illegal_write (id INT)"))
+
+        # 2. Verify multi-schema read-only extraction + SHACL conformance
+        profile = extract_from_sql(
+            pg_url,
+            SdcConfig(),
+            cdm_schema="omop_test_cdm",
+            results_schema="omop_test_results",
+            vocab_schema="omop_test_vocab",
+        )
+        assert profile.cdm_source_abbreviation == "PG_NODE"
+        assert profile.number_of_unique_individuals == 1800
+        assert profile.number_of_records == 6000
+        assert profile.min_typical_age == 24
+        assert profile.max_typical_age == 79
+        assert profile.sdc_audit is not None
+        assert profile.sdc_audit.upstream_censored_cells == 1
+        assert "device_exposure" in profile.sdc_audit.suppressed_tables
+        codes = {u.rsplit("/", 1)[-1] for u in profile.coding_systems}
+        assert {"OHDSI-VOCAB", "SNOMED-CT", "ICD-10-NAT"} <= codes
+
+        gov_path = (
+            Path(__file__).resolve().parent.parent / "examples" / "governance.hospital-es.yaml"
+        )
+        gov = GovernanceConfig.from_yaml(gov_path)
+        graph = compile_healthdcat_graph(profile, gov)
+        rep = validate_healthdcat_graph(graph)
+        assert rep.violations == []
+    finally:
+        cleanup_engine = create_engine(pg_url)
+        with cleanup_engine.begin() as conn:
+            for sch in ("omop_test_cdm", "omop_test_results", "omop_test_vocab"):
+                conn.execute(text(f"DROP SCHEMA IF EXISTS {sch} CASCADE"))
+        cleanup_engine.dispose()

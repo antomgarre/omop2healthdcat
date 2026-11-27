@@ -125,9 +125,9 @@ def extract_from_directory(dir_path: Path, sdc: SdcConfig | None = None) -> Data
             for r in op_norm["age_at_first_observation"]:
                 rn = normalize_dict_keys(r)
                 idx = safe_int(rn.get("interval_index"))
-                cval = safe_int(rn.get("count_value"))
-                if idx is not None and cval is not None and cval > 0:
-                    signals.age_histogram_bins.append((idx, cval))
+                hist_cnt = safe_int(rn.get("count_value"))
+                if idx is not None and hist_cnt is not None and hist_cnt > 0:
+                    signals.age_histogram_bins.append((idx, hist_cnt))
         if not signals.observed_yyyymms and isinstance(op_norm.get("observed_by_month"), list):
             for r in op_norm["observed_by_month"]:
                 rn = normalize_dict_keys(r)

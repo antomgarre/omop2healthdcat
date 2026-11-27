@@ -63,8 +63,8 @@ def list_schemes() -> list[dict[str, object]]:
     idx = _load_eu_skos_index()
     counts: dict[str, int] = {short: 0 for short in SCHEME_URIS}
     for meta in idx.values():
-        for sch in meta.get("schemes", []):  # type: ignore[union-attr]
-            short = _URI_TO_SHORT_SCHEME.get(str(sch))
+        for sch in meta["schemes"]:
+            short = _URI_TO_SHORT_SCHEME.get(sch)
             if short:
                 counts[short] += 1
 
@@ -95,7 +95,7 @@ def search_concepts(
 
     matches: list[dict[str, str]] = []
     for uri, meta in idx.items():
-        schemes = [str(s) for s in meta.get("schemes", [])]  # type: ignore[union-attr]
+        schemes = meta["schemes"]
         if target_scheme_uri is not None:
             if target_scheme_uri not in schemes:
                 continue

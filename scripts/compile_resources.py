@@ -15,6 +15,7 @@ import json
 import shutil
 import urllib.request
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -166,9 +167,16 @@ def copy_shacl_shapes(ehds_dir: Path, out_dir: Path) -> int:
     return len(SHACL_FILES)
 
 
+@dataclass
+class _RawSkosConcept:
+    types: set[str] = field(default_factory=set)
+    schemes: set[str] = field(default_factory=set)
+    label: str | None = None
+
+
 def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
     """Compile the 19 official EU SKOS NAL files into a deterministic gzipped JSON lookup index."""
-    concept_meta: dict[str, dict[str, set[str] | str | None]] = {}
+    concept_meta: dict[str, _RawSkosConcept] = {}
     catalogue_dir = ehds_dir / "catalogue"
 
     for vf in VOCAB_FILES:
@@ -189,21 +197,16 @@ def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
             if not about:
                 continue
 
-            entry = concept_meta.setdefault(
-                about, {"types": set(), "schemes": set(), "label": None}
-            )
-            types = entry["types"]
-            schemes = entry["schemes"]
-            assert isinstance(types, set) and isinstance(schemes, set)
+            entry = concept_meta.setdefault(about, _RawSkosConcept())
 
             if elem.tag != RDF_DESCRIPTION and elem.tag.startswith("{"):
                 ns_part, local_part = elem.tag[1:].split("}", 1)
-                types.add(ns_part + local_part)
+                entry.types.add(ns_part + local_part)
 
             for t in elem.findall(RDF_TYPE):
                 r = t.attrib.get(RDF_RES)
                 if r:
-                    types.add(
+                    entry.types.add(
                         urljoin(base_join, r) if base_join and not r.startswith("http") else r
                     )
 
@@ -213,25 +216,25 @@ def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
                     resolved = (
                         urljoin(base_join, r) if base_join and not r.startswith("http") else r
                     )
-                    schemes.add(resolved)
+                    entry.schemes.add(resolved)
 
-            if not entry["label"]:
+            if not entry.label:
                 labels = elem.findall(SKOS_PREFLABEL)
                 en_lbl = next(
                     (lbl.text for lbl in labels if lbl.attrib.get(XML_LANG) == "en" and lbl.text),
                     None,
                 )
                 any_lbl = next((lbl.text for lbl in labels if lbl.text), None)
-                entry["label"] = en_lbl or any_lbl
+                entry.label = en_lbl or any_lbl
 
     serializable = {
         uri: {
-            "types": sorted(meta["types"]),  # type: ignore[arg-type]
-            "schemes": sorted(meta["schemes"]),  # type: ignore[arg-type]
-            "label": meta["label"] or uri.rsplit("/", 1)[-1],
+            "types": sorted(meta.types),
+            "schemes": sorted(meta.schemes),
+            "label": meta.label or uri.rsplit("/", 1)[-1],
         }
         for uri, meta in sorted(concept_meta.items())
-        if meta["schemes"] or meta["types"]
+        if meta.schemes or meta.types
     }
 
     out_path = out_dir / "eu_skos_index.json.gz"

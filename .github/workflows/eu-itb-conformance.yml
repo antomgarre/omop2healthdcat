@@ -1,0 +1,71 @@
+name: EU ITB HealthDCAT-AP Conformance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  eu-itb-validate:
+    name: HealthData@EU Live ITB Validator (Non-Blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install omop2healthdcat
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "."
+
+      - name: Generate Turtle profiles and validate against EU ITB API
+        run: |
+          python - <<'EOF'
+          import base64
+          import json
+          import urllib.request
+          from pathlib import Path
+
+          from omop2healthdcat.compiler import compile_healthdcat_graph, serialize_graph
+          from omop2healthdcat.extractors import extract_from_directory
+          from omop2healthdcat.models import GovernanceConfig
+
+          gov_base = GovernanceConfig.from_yaml(Path("examples/governance.hospital-es.yaml"))
+          prof = extract_from_directory(Path("examples/demo_ares_export"), gov_base.sdc)
+
+          for access_right, val_type in (
+              ("NON_PUBLIC", "non-public"),
+              ("RESTRICTED", "restricted"),
+              ("PUBLIC", "public"),
+          ):
+              gov = gov_base.model_copy(update={"access_rights": access_right})
+              ttl_bytes = serialize_graph(compile_healthdcat_graph(prof, gov), "ttl").encode("utf-8")
+              payload = {
+                  "contentToValidate": base64.b64encode(ttl_bytes).decode("ascii"),
+                  "contentSyntax": "text/turtle",
+                  "validationType": val_type,
+              }
+              req = urllib.request.Request(
+                  "https://health-data-itb-rdf-validator.acceptance.data.health.europa.eu/shacl/ehds/api/validate",
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json", "Accept": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = json.loads(resp.read().decode("utf-8"))
+
+              counters = body.get("counters", {})
+              print(f"EU ITB [{val_type}]: result={body.get('result')} counters={counters}")
+              assert body.get("result") == "SUCCESS", body
+              assert counters.get("nrOfErrors", 0) == 0, body
+          EOF

@@ -9,7 +9,7 @@ Technical notes on upstream quirks in the official European Commission DG SANTE 
 - **Upstream specification files:** `shapes/public-shapes.ttl` (line 267), `shapes/restricted-shapes.ttl` (line 261), and `shapes/non-public-shapes.ttl` (line 285).
 - **Root cause:** `:Dataset_Shape` attaches an unnamed `[ sh:or ( ... ) ]` conditional constraint (`healthdcatap:hasStructuredData` / `healthdcatap:hasVariables`) using `sh:property` without an `sh:path` predicate. Apache Jena accepts this construct, whereas W3C-strict SHACL §2.3 engines such as `pySHACL` raise `ReportableRuntimeError` before validation starts.
 - **Upstream status:** Reported in [HealthDataEU/HealthDCAT-AP#43](https://code.europa.eu/healthdataeu/healthdcat-ap/-/issues/43) (closed `2026-11-13` for Release 9).
-- **How `omop2healthdcat` handles it:** `_load_shacl_graph()` in [`src/omop2healthdcat/validator/shacl.py`](../src/omop2healthdcat/validator/shacl.py#L72-L75) rewrites any `(s, sh:property, o)` blank node lacking `sh:path` to `(s, sh:node, o)` in memory, preserving the exact conditional semantics while keeping strict `pySHACL` validation active.
+- **How `omop2healthdcat` handles it:** `_load_shacl_graph()` in [`src/omop2healthdcat/validator/shacl.py`](../src/omop2healthdcat/validator/shacl.py#L77-L92) promotes any `(s, sh:property, o)` blank node lacking `sh:path` to a sibling `sh:NodeShape` inheriting `s`'s `sh:targetClass`, preserving DG SANTE's exact `sh:message` as a single clean violation without emitting a duplicate `sh:node` wrapper error.
 
 ---
 

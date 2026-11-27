@@ -6,26 +6,26 @@
 
 ---
 
-## Why `omop2healthdcat`?
+## Core Design Principles
 
-Under the EHDS secondary-use framework (and Commission Implementing Regulation for `HealthDCAT-AP`), health data holders must publish machine-readable `HealthDCAT-AP` RDF metadata (`Turtle` / `JSON-LD`) describing their clinical datasets, variables (`csvw:TableGroup`), coding systems, population scales, and quality indicators.
+- **Zero Hallucinated Metadata:** Only emits quantitative or semantic claims backed directly by OMOP/Achilles aggregates or explicitly declared in `governance.yaml`. Optional `HealthDCAT-AP` descriptors are never guessed.
+- **Privacy-by-Design (SDC):** Aggregates domain records prior to output-level small-cell suppression (`min_cell_count`), gates concept/vocabulary inference per cell (`>= min_cell_count`), rounds counts (`person_rounding`, `record_rounding` with explicit `rounded_up_to_floor` audit status), computes pure single-distribution `p10`/`p90` typical age bounds (`entry` via `103`/`101` or `observed_person_years` via `116`), and generalizes temporal bounds to month or year.
+- **Air-Gapped Sub-Second SHACL Validation:** Bundles official `HealthDCAT-AP` Release 8 SHACL shapes (`NON_PUBLIC`, `RESTRICTED`, `PUBLIC`) and a deterministic index of **15,447 EU SKOS concepts** (`SOURCES_LOCK.json` verified) for ~0.2 s offline validation inside hospital firewalls.
 
-Hospitals running **OMOP CDM (`v5.3` / `v5.4`)** and **OHDSI Achilles / DQD / ARES** already compute nearly all quantitative and structural metadata needed — yet teams still transcribe it manually into portals, struggle with strict European SHACL rules, and lack privacy audit trails for their Data Protection Officer (DPO).
+---
 
-`omop2healthdcat` automates that bridge safely through **3 decoupled layers**:
+## Architecture in 3 Decoupled Layers
 
-1. **Layer 1 — OMOP / Achilles / ARES Extractor + Privacy Filter (SDC):**
-   - **Dual input mode:** Read-only SQL (`PostgreSQL`, `DuckDB`, `SQLite`, including automatic detection of `dqdashboard_results` tables) **or** static export folders (`achilles_results.csv`, `achilles_results_dist.csv`, `dq-result.json`, or native `OHDSI ARES` JSON/CSV exports) with zero direct clinical database access.
-   - **Privacy-by-design (SDC):** Automatically suppresses small cells (`count < min_cell_count` or negative Achilles counts), rounds counts (`person_rounding`, `record_rounding`), computes safe `p10`/`p90` age bounds (including longitudinal follow-up estimation for birth cohorts such as Synthea/Eunomia), and truncates observation boundaries to month/year.
-   - Emits a clean, non-disclosive `DatasetProfile` JSON with an explicit `SdcAuditTrace`.
-2. **Layer 2 — Semantic Compiler (`HealthDCAT-AP Release 8`) + Air-Gapped SHACL Validator + DPO Report:**
-   - Compiles `DatasetProfile` + a lightweight `governance.yaml` into `Turtle`, `JSON-LD`, or `RDF/XML`.
-   - Automatically generates `csvw:TableGroup` / `csvw:Table` / `csvw:Column` variable dictionaries matching **both `OMOP CDM v5.3` and `v5.4`** strictly for populated tables.
-   - Maps OMOP `vocabulary_id`s observed in Achilles (`SNOMED`, `LOINC`, `RxNorm`, `ATC`, `ICD10CM`, `UCUM`, `Orphanet`, etc.) to official EU `hdeu-dcat.data.health.europa.eu` Authority URIs.
-   - Bundles the official `HealthDCAT-AP` Release 8 SHACL shapes (`NON_PUBLIC`, `RESTRICTED`, `PUBLIC`) and a compressed index of **15,447 EU SKOS concepts** for **~0.2 s 100% offline validation**.
-   - Generates self-contained **DPO / Ethics sign-off audit reports** (`--report audit_report.html` or `.md`).
-3. **Layer 3 — Standard Outputs & Modular Ecosystem Integration:**
-   - Outputs standard `.ttl` / `.jsonld` / `.rdf` artifacts ready for `Piveau`, `FAIR Data Point`, `HealthData@EU`, or downstream dataspace connector tools (such as Eclipse EDC).
+1. **Layer 1 — Read-Only OMOP / Achilles / ARES Extractor + SDC Filter:**
+   - **SQL mode (`--db-url`):** Enforces session-level read-only access (`postgresql_readonly=True`, SQLite `?mode=ro`, DuckDB `read_only=True`), strict SQL identifier validation, and ANSI-portable queries across multi-schema deployments (`--cdm-schema`, `--results-schema`, `--vocab-schema`).
+   - **Directory mode (`--from-dir`):** Reads `achilles_results.csv`, `achilles_results_dist.csv`, `dq-result.json`, or native `OHDSI ARES` JSON/CSV folders with zero clinical database connectivity.
+   - Discovers both standardized OMOP vocabularies (`SNOMED`, `LOINC`, `RxNorm`, `ATC`, `UCUM`) and local hospital source coding systems (`*_source_concept_id` analyses `*25`, e.g. `ICD10ES`, `ICD10GM`, `CIM10`, `OPS`, `CCAM`, `ICD10PCS`).
+2. **Layer 2 — `HealthDCAT-AP` Release 8 Compiler + Offline SHACL Validator + DPO Report:**
+   - Compiles `DatasetProfile` + `governance.yaml` into `Turtle`, `JSON-LD`, or `RDF/XML`, supporting **multilingual `@es` / `@en` / EU literals** on `title`, `description`, `purpose`, and `population_coverage`.
+   - Emits `csvw:TableGroup` / `csvw:Table` / `csvw:Column` dictionaries matching **`OMOP CDM v5.3` and `v5.4`** strictly for non-suppressed populated tables.
+   - Generates self-contained **DPO / Ethics Committee audit reports** (`--report dpo_audit.html` or `.md`).
+3. **Layer 3 — Standard Catalogue & Dataspace Outputs:**
+   - Produces clean `.ttl` / `.jsonld` / `.rdf` artifacts ready for `HealthData@EU`, `Piveau`, `FAIR Data Point`, or Eclipse EDC dataspace connectors.
 
 ---
 
@@ -45,7 +45,7 @@ pip install -e ".[postgres,dev]"
 omop2healthdcat demo
 ```
 
-This runs the full pipeline against a synthetic Spanish hospital OMOP/Achilles export in `omop2healthdcat_demo_out/`, producing `profile.json`, `dataset.ttl`, `dataset.jsonld`, `audit_report.html`, and `audit_report.md` with offline Release 8 SHACL verification (`0` violations).
+Runs the end-to-end pipeline on a synthetic hospital OMOP/Achilles export in `omop2healthdcat_demo_out/` (`profile.json`, `dataset.ttl`, `dataset.jsonld`, `audit_report.html`, `audit_report.md`) with `0` mandatory SHACL violations.
 
 ### 2. Explore EU Controlled Vocabularies & Generate `governance.yaml`
 
@@ -74,8 +74,6 @@ omop2healthdcat generate \
 
 ### 4. Generate from Read-Only SQL (`--db-url`)
 
-Supports PostgreSQL (`postgresql+psycopg://...`), DuckDB (`duckdb:///path/to/omop.duckdb`), or SQLite (`sqlite:///path/to/eunomia.sqlite`):
-
 ```bash
 omop2healthdcat generate \
   --db-url "postgresql+psycopg://readonly_user:pass@db.hospital.internal:5432/omop" \
@@ -87,24 +85,29 @@ omop2healthdcat generate \
   --output ./out/dataset.jsonld
 ```
 
-*(If `dqdashboard_results` exists in `--results-schema`, DQD pass-rate metrics are extracted automatically; otherwise pass `--dqd-json ./dq-result.json`.)*
+### 5. Run via Docker (e.g. alongside OHDSI Broadsea)
 
-### 5. Validate Any Existing `HealthDCAT-AP` RDF File Offline
+```bash
+docker build -t omop2healthdcat:0.3.0 .
+docker run --rm -v "$PWD:/work" omop2healthdcat:0.3.0 demo -o /work/demo_out
+```
+
+### 6. Validate Any Existing `HealthDCAT-AP` RDF File Offline
 
 ```bash
 omop2healthdcat validate ./out/dataset.ttl
 ```
 
-Access level (`non-public`, `restricted`, or `public`) is auto-detected from `dct:accessRights`, or can be forced via `--access-level`.
-
-See [docs/SHACL_COMPATIBILITY_NOTES.md](docs/SHACL_COMPATIBILITY_NOTES.md) for technical notes on Release 8 SHACL and EU ITB validator compatibility.
+See [docs/SHACL_COMPATIBILITY_NOTES.md](docs/SHACL_COMPATIBILITY_NOTES.md) for technical notes on Release 8 SHACL and EU ITB validator compatibility, and [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ---
 
-## Development & Tests
+## Development & Verification
 
 ```bash
+ruff format --check src tests scripts
 ruff check src tests scripts
+mypy src tests scripts
 pytest -v
 ```
 
@@ -112,5 +115,5 @@ pytest -v
 
 ## License & Attribution
 
-Released under the **Apache License 2.0** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
+Released under the **Apache License 2.0** (see [LICENSE](LICENSE), [NOTICE](NOTICE), and [CITATION.cff](CITATION.cff)).
 Built upon official schemas from European Commission DG SANTE (`HealthDCAT-AP` Release 8, `CC-BY-4.0`) and OHDSI (`CommonDataModel` v5.3.2 & v5.4.0, `Achilles`, `Apache-2.0`).

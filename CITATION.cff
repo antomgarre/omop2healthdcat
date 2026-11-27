@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use omop2healthdcat in research or EHDS metadata infrastructure, please cite it using the metadata below."
+title: "omop2healthdcat: Privacy-Preserving EHDS HealthDCAT-AP Release 8 Metadata Compiler and Offline SHACL Validator for OHDSI OMOP CDM"
+type: software
+version: 0.3.0
+date-released: "2026-11-27"
+license: Apache-2.0
+repository-code: "https://github.com/antomgarre/omop2healthdcat"
+authors:
+  - family-names: "Martin Garre"
+    given-names: "Antonio"
+keywords:
+  - "OMOP CDM"
+  - "OHDSI"
+  - "Achilles"
+  - "ARES"
+  - "European Health Data Space"
+  - "EHDS"
+  - "HealthDCAT-AP"
+  - "SHACL"
+  - "Statistical Disclosure Control"

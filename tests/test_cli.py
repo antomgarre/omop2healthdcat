@@ -12,6 +12,10 @@ runner = CliRunner()
 
 
 def test_cli_demo_and_validate(tmp_path: Path) -> None:
+    ver_res = runner.invoke(app, ["--version"])
+    assert ver_res.exit_code == 0, ver_res.output
+    assert "omop2healthdcat 0.3.0" in ver_res.output
+
     out_dir = tmp_path / "demo_out"
     res = runner.invoke(app, ["demo", "--output-dir", str(out_dir)])
     assert res.exit_code == 0, res.output

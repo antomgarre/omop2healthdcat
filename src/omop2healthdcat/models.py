@@ -16,6 +16,42 @@ CountStatus = Literal[
     "suppressed_small_cell",
     "not_available",
 ]
+LocalizedText = str | dict[str, str]
+
+
+def _validate_localized_field(value: LocalizedText | None, field_name: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError(f"GovernanceConfig '{field_name}' cannot be blank.")
+        return
+    if not value:
+        raise ValueError(
+            f"GovernanceConfig '{field_name}' language dictionary must contain at least one entry."
+        )
+    for lang_tag, text_val in value.items():
+        if not str(lang_tag).strip() or not str(text_val).strip():
+            raise ValueError(
+                f"GovernanceConfig '{field_name}' contains an empty language tag or text value."
+            )
+
+
+def resolve_primary_text(
+    value: LocalizedText | None,
+    default_lang: str,
+    fallback: str = "",
+) -> str:
+    """Select the primary display string from a scalar or multilingual `lang -> text` mapping."""
+    if value is None:
+        return fallback
+    if isinstance(value, str):
+        return value
+    if default_lang in value:
+        return value[default_lang]
+    if "en" in value:
+        return value["en"]
+    return next(iter(value.values()), fallback)
 
 
 class SdcConfig(BaseModel):
@@ -81,6 +117,8 @@ class GovernanceConfig(BaseModel):
     dataset_uri_base: str
     identifier_prefix: str = "urn:omop"
     default_lang: str = "en"
+    title: LocalizedText | None = None
+    description: LocalizedText | None = None
     access_rights: Literal["NON_PUBLIC", "RESTRICTED", "PUBLIC"] = "NON_PUBLIC"
     applicable_legislation: list[str] = Field(
         default_factory=lambda: ["http://data.europa.eu/eli/reg/2025/327/oj"]
@@ -99,9 +137,9 @@ class GovernanceConfig(BaseModel):
     catalog_publisher_type: str | None = None
     dataset_version: str | None = None
     provenance_note: str | None = None
-    purpose: str | None = None
+    purpose: LocalizedText | None = None
     legal_basis_description: str | None = None
-    population_coverage: str | None = None
+    population_coverage: LocalizedText | None = None
     keywords: list[str] = Field(default_factory=list)
     accrual_periodicity: str | None = None
     documentation_urls: list[str] = Field(default_factory=list)
@@ -141,6 +179,13 @@ class GovernanceConfig(BaseModel):
                 "GovernanceConfig 'min_typical_age_override' cannot exceed "
                 "'max_typical_age_override'."
             )
+        for fname, fval in (
+            ("title", self.title),
+            ("description", self.description),
+            ("purpose", self.purpose),
+            ("population_coverage", self.population_coverage),
+        ):
+            _validate_localized_field(fval, fname)
         return self
 
     @classmethod
