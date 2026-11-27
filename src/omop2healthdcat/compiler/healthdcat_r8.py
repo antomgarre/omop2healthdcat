@@ -28,9 +28,7 @@ EU_AUTH_BASE = "http://publications.europa.eu/resource/authority"
 HDEU_AUTH_BASE = "https://hdeu-dcat.data.health.europa.eu/resource/authority"
 OMOP_STANDARD_URI = URIRef(f"{HDEU_AUTH_BASE}/standard/OMOP-CDM")
 HEAL_THEME_URI = URIRef(f"{EU_AUTH_BASE}/data-theme/HEAL")
-STATISTICAL_TYPE_URI = URIRef(f"{EU_AUTH_BASE}/dataset-type/STATISTICAL")
-ADMS_PUB_NATIONAL_URI = URIRef("http://purl.org/adms/publishertype/NationalAuthority")
-DEFAULT_CC_BY_4_0 = "http://publications.europa.eu/resource/authority/licence/CC_BY_4_0"
+ADMS_PUB_BASE = "http://purl.org/adms/publishertype"
 ADMS_LIC_BASE = "http://purl.org/adms/licencetype"
 
 
@@ -65,8 +63,9 @@ def _add_health_agent(graph: Graph, node_uri: URIRef, agent: AgentConfig, lang: 
     """Emit a foaf:Agent conforming to HealthAgent_Shape / HealthPublisherAgent_Shape."""
     graph.add((node_uri, RDF.type, FOAF.Agent))
     graph.add((node_uri, FOAF.name, RdfLiteral(agent.name, lang=lang)))
-    pub_type_uri = _resolve_uri(agent.publisher_type, f"{HDEU_AUTH_BASE}/publisher-type")
-    graph.add((node_uri, DCTERMS.type, pub_type_uri))
+    if agent.publisher_type and agent.publisher_type.strip():
+        pub_type_uri = _resolve_uri(agent.publisher_type, f"{HDEU_AUTH_BASE}/publisher-type")
+        graph.add((node_uri, DCTERMS.type, pub_type_uri))
     if agent.description:
         graph.add((node_uri, DCTERMS.description, RdfLiteral(agent.description, lang=lang)))
 
@@ -145,7 +144,14 @@ def compile_healthdcat_graph(
         g.add((catalog_uri, DCTERMS.publisher, cat_pub_uri))
         g.add((cat_pub_uri, RDF.type, FOAF.Agent))
         g.add((cat_pub_uri, FOAF.name, RdfLiteral(gov.publisher.name, lang=lang)))
-        g.add((cat_pub_uri, DCTERMS.type, ADMS_PUB_NATIONAL_URI))
+        if gov.catalog_publisher_type:
+            g.add(
+                (
+                    cat_pub_uri,
+                    DCTERMS.type,
+                    _resolve_uri(gov.catalog_publisher_type, ADMS_PUB_BASE),
+                )
+            )
         g.add((catalog_uri, DCAT.themeTaxonomy, URIRef(f"{EU_AUTH_BASE}/data-theme")))
         for leg in gov.applicable_legislation:
             leg_uri = URIRef(leg)
@@ -173,9 +179,9 @@ def compile_healthdcat_graph(
     g.add((dataset_uri, DCTERMS.description, RdfLiteral(description, lang=lang)))
 
     release_tag = (
-        profile.cdm_release_date.isoformat()
-        if profile.cdm_release_date
-        else (profile.source_release_date.isoformat() if profile.source_release_date else "current")
+        gov.dataset_version
+        or (profile.cdm_release_date.isoformat() if profile.cdm_release_date else None)
+        or (profile.source_release_date.isoformat() if profile.source_release_date else "current")
     )
     identifier = f"{gov.identifier_prefix.rstrip(':')}:{slug}:{release_tag}"
     g.add((dataset_uri, DCTERMS.identifier, RdfLiteral(identifier)))
@@ -189,7 +195,9 @@ def compile_healthdcat_graph(
         g.add((dataset_uri, DCATAP.applicableLegislation, leg_uri))
         g.add((leg_uri, RDF.type, ELI.LegalResource))
 
-    g.add((dataset_uri, DCTERMS.type, STATISTICAL_TYPE_URI))
+    for dt in dict.fromkeys(gov.dataset_types):
+        g.add((dataset_uri, DCTERMS.type, _resolve_uri(dt, f"{EU_AUTH_BASE}/dataset-type")))
+
     g.add((dataset_uri, DCTERMS.conformsTo, OMOP_STANDARD_URI))
     g.add((OMOP_STANDARD_URI, RDF.type, DCTERMS.Standard))
 
@@ -252,7 +260,7 @@ def compile_healthdcat_graph(
     if gov.contact_point.url:
         g.add((vcard_uri, VCARD.hasURL, URIRef(gov.contact_point.url)))
 
-    # Dates & versions
+    # Dates & dataset release version (never conflate OMOP CDM model version with dataset version)
     if profile.source_release_date:
         g.add(
             (
@@ -269,11 +277,19 @@ def compile_healthdcat_graph(
                 RdfLiteral(profile.cdm_release_date.isoformat(), datatype=XSD.date),
             )
         )
-    g.add((dataset_uri, URIRef(f"{DCAT}version"), RdfLiteral(f"OMOP-CDM-{profile.cdm_version}")))
+    eff_dataset_version = gov.dataset_version or (
+        profile.cdm_release_date.isoformat()
+        if profile.cdm_release_date
+        else (profile.source_release_date.isoformat() if profile.source_release_date else None)
+    )
+    if eff_dataset_version:
+        g.add((dataset_uri, URIRef(f"{DCAT}version"), RdfLiteral(eff_dataset_version)))
 
-    # Coding systems & vocabulary version
-    for cs in profile.coding_systems:
-        cs_uri = URIRef(cs)
+    # Coding systems (extracted + optional explicit governance additions) & vocabulary version
+    all_coding_uris = [URIRef(cs) for cs in profile.coding_systems]
+    for extra_cs in gov.extra_coding_systems:
+        all_coding_uris.append(_resolve_uri(extra_cs, f"{HDEU_AUTH_BASE}/coding-system"))
+    for cs_uri in dict.fromkeys(all_coding_uris):
         g.add((dataset_uri, HEALTHDCATAP.hasCodingSystem, cs_uri))
         g.add((cs_uri, RDF.type, DCTERMS.Standard))
     if profile.vocabulary_version:
@@ -460,12 +476,14 @@ def compile_healthdcat_graph(
         for leg in gov.applicable_legislation:
             g.add((d_uri, DCATAP.applicableLegislation, URIRef(leg)))
 
-        fmt_uri = _resolve_uri(dist.format, f"{EU_AUTH_BASE}/file-type")
-        g.add((d_uri, DCTERMS["format"], fmt_uri))
-        g.add((fmt_uri, RDF.type, DCTERMS.MediaTypeOrExtent))
+        if dist.format:
+            fmt_uri = _resolve_uri(dist.format, f"{EU_AUTH_BASE}/file-type")
+            g.add((d_uri, DCTERMS["format"], fmt_uri))
+            g.add((fmt_uri, RDF.type, DCTERMS.MediaTypeOrExtent))
 
-        avail_uri = _resolve_uri(dist.availability, f"{EU_AUTH_BASE}/planned-availability")
-        g.add((d_uri, DCATAP.availability, avail_uri))
+        if dist.availability:
+            avail_uri = _resolve_uri(dist.availability, f"{EU_AUTH_BASE}/planned-availability")
+            g.add((d_uri, DCATAP.availability, avail_uri))
 
         if dist.status:
             status_uri = _resolve_uri(dist.status, f"{EU_AUTH_BASE}/distribution-status")
@@ -505,13 +523,10 @@ def compile_healthdcat_graph(
         g.add((a_uri, DCAT.accessURL, URIRef(gov.analytics_url)))
         for leg in gov.applicable_legislation:
             g.add((a_uri, DCATAP.applicableLegislation, URIRef(leg)))
-        json_fmt = URIRef(f"{EU_AUTH_BASE}/file-type/JSON")
-        g.add((a_uri, DCTERMS["format"], json_fmt))
-        g.add((json_fmt, RDF.type, DCTERMS.MediaTypeOrExtent))
-        g.add(
-            (a_uri, DCATAP.availability, URIRef(f"{EU_AUTH_BASE}/planned-availability/AVAILABLE"))
-        )
-        _add_license(g, a_uri, DEFAULT_CC_BY_4_0)
+        if gov.analytics_url.lower().endswith(".json"):
+            json_fmt = URIRef(f"{EU_AUTH_BASE}/file-type/JSON")
+            g.add((a_uri, DCTERMS["format"], json_fmt))
+            g.add((json_fmt, RDF.type, DCTERMS.MediaTypeOrExtent))
 
     if gov.sample_url:
         s_uri = URIRef(f"{dataset_base}/sample")
@@ -531,13 +546,10 @@ def compile_healthdcat_graph(
         g.add((s_uri, DCAT.accessURL, URIRef(gov.sample_url)))
         for leg in gov.applicable_legislation:
             g.add((s_uri, DCATAP.applicableLegislation, URIRef(leg)))
-        parquet_fmt = URIRef(f"{EU_AUTH_BASE}/file-type/PARQUET")
-        g.add((s_uri, DCTERMS["format"], parquet_fmt))
-        g.add((parquet_fmt, RDF.type, DCTERMS.MediaTypeOrExtent))
-        g.add(
-            (s_uri, DCATAP.availability, URIRef(f"{EU_AUTH_BASE}/planned-availability/AVAILABLE"))
-        )
-        _add_license(g, s_uri, DEFAULT_CC_BY_4_0)
+        if gov.sample_url.lower().endswith(".parquet"):
+            parquet_fmt = URIRef(f"{EU_AUTH_BASE}/file-type/PARQUET")
+            g.add((s_uri, DCTERMS["format"], parquet_fmt))
+            g.add((parquet_fmt, RDF.type, DCTERMS.MediaTypeOrExtent))
 
     if profile.dqd and (gov.analytics_url or profile.dqd.report_url):
         qa_node = BNode()
@@ -549,18 +561,20 @@ def compile_healthdcat_graph(
         assert body_url is not None
         g.add((qa_node, OA.hasBody, URIRef(body_url)))
 
-    # Provenance generation activity
-    act_uri = URIRef(f"{dataset_base}/generation-activity")
-    g.add((dataset_uri, PROV.wasGeneratedBy, act_uri))
-    g.add((act_uri, RDF.type, PROV.Activity))
-    g.add(
-        (
-            act_uri,
-            RDFS.label,
-            RdfLiteral(f"ETL harmonization into OMOP CDM v{profile.cdm_version}", lang="en"),
+    # Provenance generation activity (emitted strictly when health_activities are declared)
+    if gov.health_activities:
+        act_uri = URIRef(f"{dataset_base}/generation-activity")
+        g.add((dataset_uri, PROV.wasGeneratedBy, act_uri))
+        g.add((act_uri, RDF.type, PROV.Activity))
+        g.add(
+            (
+                act_uri,
+                RDFS.label,
+                RdfLiteral(f"ETL harmonization into OMOP CDM v{profile.cdm_version}", lang="en"),
+            )
         )
-    )
-    g.add((act_uri, DCTERMS.type, URIRef(f"{HDEU_AUTH_BASE}/health-activity/HOSPITAL_RECORDS")))
+        for ha in dict.fromkeys(gov.health_activities):
+            g.add((act_uri, DCTERMS.type, _resolve_uri(ha, f"{HDEU_AUTH_BASE}/health-activity")))
 
     return g
 

@@ -7,6 +7,7 @@ dist/
 build/
 .pytest_cache/
 .ruff_cache/
+.cache/
 demo_out/
 omop2healthdcat_demo_out/
 .DS_Store

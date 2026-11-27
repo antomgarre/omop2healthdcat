@@ -1,0 +1,40 @@
+{
+  "compiled_artifacts_sha256": {
+    "demo/ares_export/achilles_results.csv": "901f0072f9fd378218d2647a84d8d707373e9a8d8367d9364bb126f3333a1547",
+    "demo/ares_export/achilles_results_dist.csv": "f823a953da186929bdf596e799713d49e96b4af5e311c80f7a2b44ca4440cc1c",
+    "demo/ares_export/cdmsource.csv": "ec30dd0ece5c7a776bcca28c715e5ec676c4ac2dcb94788bc879794310b04969",
+    "demo/ares_export/concept.csv": "0f970049adea53077810696d9a12dfae4bdd67727b5625a7b0b02087817457c1",
+    "demo/ares_export/dq-result.json": "ce3b799c7a5bab9635b6eec17757709b61f753318aa9c148d01689556166cd83",
+    "demo/governance.yaml": "2f9ea2a26597fe93cc7c766161c3d44b4773ffbf6feb8675e7c5ab916f5f4abd",
+    "eu_skos_index.json.gz": "6d750c81301173de0c8ca56dc88aac8bc5860be14ebf4ae7b33f67390cda6e23",
+    "omop_cdm_v53_fields.json": "92ca1c1127875c1826ef19a8a14a85bfab7b5c797660acd7e989339d17405195",
+    "omop_cdm_v54_fields.json": "c35def1bf6a8f7519f6849d8fb2b53816a7d4b9a26e237cc81d22f60c922166c",
+    "shacl/release-8/catalogue/range.ttl": "e4c42ebf74e0e0fdbb542bb85ce4628013a1ed810da08471186a5df32ed8d108",
+    "shacl/release-8/catalogue/shapes.ttl": "0462c70f9a8db33e859aa986656e4411dfdad5fe42d9ab672abca6595c22bf85",
+    "shacl/release-8/catalogue/shapes_recommended.ttl": "74c801288209c2b3c9a5c06ef1fbdbe1d155020a12e3f7ccb1fa71edea3c786d",
+    "shacl/release-8/controlled-vocabularies/mdr-vocabularies.shape.ttl": "da998b04c76c863d74dd6f5f67414815cebdb6cf056fe0b75f61c0dcebc2ed34",
+    "shacl/release-8/deprecated/deprecateduris.ttl": "a0094d2669228a1d3744dbbf99560e6f4dc221485f8d08fee993a8324c57dc4d",
+    "shacl/release-8/ranges/range.ttl": "819e118441efaf0221a090ac080e92735112239bf88a2acb08b9e8361711418a",
+    "shacl/release-8/recommended/non-public-shapes_recommended.ttl": "f8b190a6f082010c71e973a521634aad020a6a57e6d43d88b9ff8bd31e064e48",
+    "shacl/release-8/recommended/public-shapes_recommended.ttl": "d576682e0a2ffadc986e67e1c602fd1c5e59aac0df234d0903f404ebb0a69503",
+    "shacl/release-8/recommended/restricted-shapes_recommended.ttl": "0db61297b23c052ba9d21bf43d7a022e2f57488d623709af0102f017a25a7abd",
+    "shacl/release-8/shapes/graph-guard.ttl": "0df9d8580c584edac0af3829464d5a30ed549320a27b68be7314ec9d35d6d8e3",
+    "shacl/release-8/shapes/non-public-shapes.ttl": "a3a437940302d3915042b986b0885c73f56f16ea2f6af66920e3cc13454adf75",
+    "shacl/release-8/shapes/public-shapes.ttl": "64865de17c1e02995faafc5277b6879aad09ee65e9779b3ed6c5af63b8b17a48",
+    "shacl/release-8/shapes/restricted-shapes.ttl": "f3bb4d39502d46229eeb7d3de87741e02bc5bd8384a8ce46a78e00c26b109e19"
+  },
+  "upstream_sources": {
+    "healthdcat_ap": {
+      "commit": "cd7841fcb98bedbc567364e27ae0d8740fde84cd",
+      "release": "release-8",
+      "repository": "https://code.europa.eu/HealthDataEU/HealthDCAT-AP"
+    },
+    "ohdsi_cdm": {
+      "repository": "https://github.com/OHDSI/CommonDataModel",
+      "tags": {
+        "5.3": "v5.3.2",
+        "5.4": "v5.4.0"
+      }
+    }
+  }
+}

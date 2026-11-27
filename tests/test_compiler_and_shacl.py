@@ -1,9 +1,13 @@
 """Tests for HealthDCAT-AP Release 8 RDF compiler and offline SHACL validation."""
 
+import hashlib
+import json
 from pathlib import Path
 
+import pytest
+from pydantic import ValidationError
 from rdflib import Graph, Literal, Namespace, URIRef
-from rdflib.namespace import DCTERMS
+from rdflib.namespace import DCAT, DCTERMS, PROV
 
 from omop2healthdcat.compiler import compile_healthdcat_graph, serialize_graph
 from omop2healthdcat.extractors import extract_from_directory
@@ -114,3 +118,104 @@ def test_omop_v53_csvw_schema_selection_and_dpo_audit_reports() -> None:
         assert "No Hospital Action Required" in doc
         assert "peer-reviewed publications" in doc
         assert "country/ESP" in doc
+
+
+def test_zero_invented_defaults_and_mandatory_governance_validation() -> None:
+    profile, _ = _load_demo_inputs()
+    minimal_base = {
+        "dataset_uri_base": "https://hospital.example.org/omop",
+        "access_rights": "NON_PUBLIC",
+        "dataset_types": ["STATISTICAL"],
+        "health_categories": ["EHRS"],
+        "publisher": {
+            "name": "Minimal Hospital",
+            "publisher_type": "inpatient-institute",
+            "email": "data@hospital.example.org",
+        },
+        "hdab": {
+            "name": "Minimal HDAB",
+            "email": "hdab@authority.example.org",
+        },
+        "contact_point": {
+            "fn": "Minimal Contact",
+            "email": "contact@hospital.example.org",
+        },
+        "distributions": [
+            {
+                "title": "SPE Endpoint",
+                "description": "Access via SPE.",
+                "access_url": "https://hdab.authority.example.org/request",
+            }
+        ],
+    }
+
+    # Missing health_categories -> ValidationError
+    with pytest.raises(ValidationError):
+        GovernanceConfig.model_validate({**minimal_base, "health_categories": []})
+
+    # Missing publisher.publisher_type -> ValidationError
+    with pytest.raises(ValidationError):
+        GovernanceConfig.model_validate(
+            {
+                **minimal_base,
+                "publisher": {"name": "Minimal Hospital", "email": "data@hospital.example.org"},
+            }
+        )
+
+    # Missing dataset_types on NON_PUBLIC -> ValidationError
+    with pytest.raises(ValidationError):
+        GovernanceConfig.model_validate({**minimal_base, "dataset_types": []})
+
+    # Minimal valid config emits ZERO invented optional claims and still passes mandatory SHACL
+    gov = GovernanceConfig.model_validate(minimal_base)
+    prof_no_dates = profile.model_copy(
+        update={"source_release_date": None, "cdm_release_date": None}
+    )
+    graph = compile_healthdcat_graph(prof_no_dates, gov, include_catalog=True)
+    rep = validate_healthdcat_graph(graph)
+    assert rep.violations == []
+
+    assert list(graph.triples((None, HEALTHDCATAP.healthTheme, None))) == []
+    assert list(graph.triples((None, DCTERMS.accrualPeriodicity, None))) == []
+    assert list(graph.triples((None, DCAT.temporalResolution, None))) == []
+    assert list(graph.triples((None, PROV.wasGeneratedBy, None))) == []
+    assert list(graph.triples((None, URIRef(f"{DCAT}version"), None))) == []
+    ttl = serialize_graph(graph, "ttl")
+    assert "HOSPITAL_RECORDS" not in ttl
+    assert "NationalAuthority" not in ttl
+    assert "OMOP-CDM-5.4" not in ttl
+
+
+def test_demo_fixtures_rfc2606_hygiene_and_sources_lock_parity() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    examples_dir = repo_root / "examples"
+    res_dir = repo_root / "src" / "omop2healthdcat" / "resources"
+
+    # 1. Governance & ARES demo fixtures stay synchronized
+    ex_gov = (examples_dir / "governance.hospital-es.yaml").read_bytes()
+    res_gov = (res_dir / "demo" / "governance.yaml").read_bytes()
+    assert ex_gov == res_gov
+    assert b"gob.es" not in ex_gov
+
+    ex_files = {
+        p.name: p.read_bytes() for p in (examples_dir / "demo_ares_export").iterdir() if p.is_file()
+    }
+    res_files = {
+        p.name: p.read_bytes() for p in (res_dir / "demo" / "ares_export").iterdir() if p.is_file()
+    }
+    assert ex_files == res_files
+
+    # 2. compile_resources.py has no developer-local paths and SOURCES_LOCK.json matches SHA-256
+    compiler_script = (repo_root / "scripts" / "compile_resources.py").read_text(encoding="utf-8")
+    assert "/home/" not in compiler_script
+
+    lock_path = res_dir / "SOURCES_LOCK.json"
+    assert lock_path.is_file()
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    recorded = lock["compiled_artifacts_sha256"]
+    actual = {
+        p.relative_to(res_dir).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(res_dir.rglob("*"))
+        if p.is_file() and p.name != "SOURCES_LOCK.json"
+    }
+    assert recorded == actual

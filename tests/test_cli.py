@@ -99,4 +99,22 @@ def test_cli_vocab_and_init(tmp_path: Path) -> None:
     )
     assert res_init.exit_code == 0, res_init.output
     assert gov_out.is_file()
-    assert "Hospital Clínico Test" in gov_out.read_text(encoding="utf-8")
+    gov_text = gov_out.read_text(encoding="utf-8")
+    assert "Hospital Clínico Test" in gov_text
+    assert "gob.es" not in gov_text
+
+    # Incomplete governance YAML (missing mandatory health_categories) must exit cleanly with code 2
+    bad_gov = tmp_path / "bad_gov.yaml"
+    bad_gov.write_text('dataset_uri_base: "https://example.org/omop"\n', encoding="utf-8")
+    res_bad = runner.invoke(
+        app,
+        [
+            "generate",
+            "--from-dir",
+            str(Path(__file__).resolve().parent.parent / "examples" / "demo_ares_export"),
+            "--governance",
+            str(bad_gov),
+        ],
+    )
+    assert res_bad.exit_code == 2
+    assert "Invalid governance configuration" in res_bad.output

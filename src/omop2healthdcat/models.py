@@ -25,7 +25,7 @@ class AgentConfig(BaseModel):
     """Organization/Agent metadata used for publisher, custodian, and HDAB."""
 
     name: str
-    publisher_type: str = "inpatient-institute"
+    publisher_type: str | None = None
     email: str | None = None
     contact_page: str | None = None
     description: str | None = None
@@ -59,10 +59,10 @@ class DistributionConfig(BaseModel):
     title: str
     description: str
     access_url: str
-    format: str = "SQL"
-    availability: str = "AVAILABLE"
-    status: str | None = "COMPLETED"
-    license: str | None = "http://publications.europa.eu/resource/authority/licence/CC_BY_4_0"
+    format: str | None = None
+    availability: str | None = None
+    status: str | None = None
+    license: str | None = None
     rights_statement: str | None = None
 
 
@@ -71,27 +71,33 @@ class GovernanceConfig(BaseModel):
 
     dataset_uri_base: str
     identifier_prefix: str = "urn:omop"
-    languages: list[str] = Field(default_factory=lambda: ["ENG"])
-    spatial: list[str] = Field(default_factory=list)
+    default_lang: str = "en"
     access_rights: Literal["NON_PUBLIC", "RESTRICTED", "PUBLIC"] = "NON_PUBLIC"
     applicable_legislation: list[str] = Field(
         default_factory=lambda: ["http://data.europa.eu/eli/reg/2025/327/oj"]
     )
-    health_categories: list[str] = Field(default_factory=lambda: ["EHRS"])
-    health_themes: list[str] = Field(default_factory=lambda: ["HEALTH_SYSTEMS"])
+    dataset_types: list[str] = Field(default_factory=list)
+    health_categories: list[str] = Field(min_length=1)
+    health_themes: list[str] = Field(default_factory=list)
+    health_activities: list[str] = Field(default_factory=list)
+    extra_coding_systems: list[str] = Field(default_factory=list)
+    languages: list[str] = Field(default_factory=list)
+    spatial: list[str] = Field(default_factory=list)
     publisher: AgentConfig
     custodian: AgentConfig | None = None
     hdab: AgentConfig
     contact_point: ContactVCardConfig
+    catalog_publisher_type: str | None = None
+    dataset_version: str | None = None
     provenance_note: str | None = None
     purpose: str | None = None
     legal_basis_description: str | None = None
     population_coverage: str | None = None
     keywords: list[str] = Field(default_factory=list)
-    accrual_periodicity: str = "MONTHLY"
+    accrual_periodicity: str | None = None
     documentation_urls: list[str] = Field(default_factory=list)
     landing_page: str | None = None
-    temporal_resolution: str | None = "P1D"
+    temporal_resolution: str | None = None
     is_referenced_by: list[str] = Field(default_factory=list)
     relations: list[str] = Field(default_factory=list)
     retention_start: date | None = None
@@ -99,8 +105,23 @@ class GovernanceConfig(BaseModel):
     distributions: list[DistributionConfig] = Field(min_length=1)
     analytics_url: str | None = None
     sample_url: str | None = None
-    default_lang: str = "en"
     sdc: SdcConfig = Field(default_factory=SdcConfig)
+
+    @model_validator(mode="after")
+    def _check_governance_requirements(self) -> GovernanceConfig:
+        if not self.publisher.publisher_type or not self.publisher.publisher_type.strip():
+            raise ValueError(
+                "GovernanceConfig 'publisher.publisher_type' is required "
+                "(e.g. 'inpatient-institute', 'university'; "
+                "run 'omop2healthdcat vocab publisher-type')."
+            )
+        if self.access_rights == "NON_PUBLIC" and not self.dataset_types:
+            raise ValueError(
+                "GovernanceConfig 'dataset_types' requires at least one entry when "
+                "access_rights is 'NON_PUBLIC' (e.g. ['STATISTICAL'] or ['SYNTHETIC_DATA']; "
+                "run 'omop2healthdcat vocab dataset-type')."
+            )
+        return self
 
     @classmethod
     def from_yaml(cls, path: Path) -> GovernanceConfig:

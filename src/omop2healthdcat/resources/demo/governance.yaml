@@ -1,7 +1,20 @@
-dataset_uri_base: "https://datos.salud.gob.es/catalogo/omop"
+# Example HealthDCAT-AP Release 8 governance configuration (Spanish Hospital / ENDS Demo)
+# Uses RFC 2606 reserved `.example.es` domains — replace with your institutional URIs in production.
+
+dataset_uri_base: "https://catalogo.hospital-demo.example.es/omop"
 identifier_prefix: "urn:omop:es:demo"
 default_lang: "es"
 access_rights: "NON_PUBLIC"
+
+# Required for NON_PUBLIC datasets (see `omop2healthdcat vocab dataset-type`)
+dataset_types:
+  - "STATISTICAL"
+
+# Required across all EHDS profiles (Art. 51 EHDS — see `omop2healthdcat vocab healthcategories`)
+health_categories:
+  - "EHRS"
+
+# Optional recommended EU controlled vocabularies
 languages:
   - "SPA"
   - "ENG"
@@ -9,11 +22,11 @@ spatial:
   - "ESP"
 applicable_legislation:
   - "http://data.europa.eu/eli/reg/2025/327/oj"
-health_categories:
-  - "EHRS"
 health_themes:
   - "HEALTH_SYSTEMS"
   - "NONCOMMUNICABLE_DISEASES"
+health_activities:
+  - "HOSPITAL_RECORDS"
 accrual_periodicity: "MONTHLY"
 temporal_resolution: "P1D"
 
@@ -25,16 +38,16 @@ publisher:
   description: "Unidad de Ciencia de Datos Clínicos y Estandarización OMOP."
 
 custodian:
-  name: "Servicio de Salud Autonómico"
+  name: "Servicio de Salud Autonómico Demo"
   publisher_type: "regional-authority"
-  email: "custodia@salud.example.es"
-  contact_page: "https://salud.example.es/"
+  email: "custodia@salud-demo.example.es"
+  contact_page: "https://salud-demo.example.es/"
 
 hdab:
-  name: "Espacio Nacional de Datos de Salud (ENDS) - HDAB Demo"
+  name: "Organismo de Acceso a Datos de Salud (HDAB Demo)"
   publisher_type: "national-authority"
-  email: "hdab@ends.example.es"
-  contact_page: "https://ends.gob.es/"
+  email: "hdab@salud-demo.example.es"
+  contact_page: "https://hdab.salud-demo.example.es/"
 
 contact_point:
   fn: "Oficina Técnica OMOP / EHDS"
@@ -57,7 +70,7 @@ retention_end: 2036-12-31
 distributions:
   - title: "Acceso en Entorno de Procesamiento Seguro (SPE)"
     description: "Ejecución federada OHDSI Strategus / HADES en SPE sujeta a Data Permit emitido por el HDAB."
-    access_url: "https://ends.gob.es/solicitud-acceso"
+    access_url: "https://hdab.salud-demo.example.es/solicitud-acceso"
     format: "SQL"
     availability: "AVAILABLE"
     status: "COMPLETED"
@@ -65,7 +78,7 @@ distributions:
     rights_statement: "Acceso restringido a proyectos aprobados por el HDAB competente bajo Reglamento (UE) 2025/327."
 
 analytics_url: "https://hospital-demo.example.es/omop/ares/dq-result.json"
-sample_url: "https://github.com/OHDSI/Eunomia"
+sample_url: "https://hospital-demo.example.es/omop/sample.parquet"
 
 sdc:
   min_cell_count: 10

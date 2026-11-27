@@ -224,20 +224,30 @@ def extract_from_directory(dir_path: Path, sdc: SdcConfig | None = None) -> Data
         if rows:
             populated_tables.add(tbl)
 
-    # 5. Vocabularies from optional vocabularies.csv or concept.csv
+    # 5. Vocabularies from optional vocabularies.csv or referenced concepts in concept.csv
     vocab_ids: set[str] = set()
     for row in _read_csv_rows(dir_path / "vocabularies.csv"):
         vid = row.get("vocabulary_id")
-        if vid:
-            vocab_ids.add(str(vid).strip())
+        if not vid:
+            continue
+        cnt_raw = (
+            row.get("record_count")
+            or row.get("count_value")
+            or row.get("person_count")
+            or row.get("concept_count")
+        )
+        if cnt_raw is not None and str(cnt_raw).strip() != "":
+            cnt_val = safe_int(cnt_raw)
+            if cnt_val is None or cnt_val < sdc_cfg.min_cell_count:
+                continue
+        vocab_ids.add(str(vid).strip())
 
-    for row in _read_csv_rows(dir_path / "concept.csv"):
-        cid = safe_int(row.get("concept_id"))
-        vid = row.get("vocabulary_id")
-        if vid and (
-            not referenced_concept_ids or (cid is not None and cid in referenced_concept_ids)
-        ):
-            vocab_ids.add(str(vid).strip())
+    if referenced_concept_ids:
+        for row in _read_csv_rows(dir_path / "concept.csv"):
+            cid = safe_int(row.get("concept_id"))
+            vid = row.get("vocabulary_id")
+            if vid and cid is not None and cid in referenced_concept_ids:
+                vocab_ids.add(str(vid).strip())
 
     if not cdm_meta and not achilles_rows and person_json is None and not raw_records_by_domain:
         raise ValueError(f"No OMOP/Achilles/ARES metadata files found in directory: {dir_path}")

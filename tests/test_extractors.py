@@ -94,6 +94,37 @@ def test_extract_from_pure_ohdsi_ares_directory(tmp_path: Path) -> None:
     assert profile.dqd is not None and profile.dqd.pct_passed == 95.0
 
 
+def test_directory_extractor_ignores_unreferenced_concepts_and_small_vocab_counts(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "cdmsource.csv").write_text(
+        "CDM_SOURCE_NAME,CDM_SOURCE_ABBREVIATION,CDM_VERSION\n"
+        '"Filtered Vocab Node","FV_NODE","5.4"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "person.json").write_text(
+        json.dumps(
+            {"SUMMARY": [{"ATTRIBUTE_NAME": "Number of persons", "ATTRIBUTE_VALUE": "800"}]}
+        ),
+        encoding="utf-8",
+    )
+    # Full Athena concept.csv dump in an ARES folder without achilles_results concept references
+    # must NOT advertise unreferenced vocabularies like MEDDRA or MESH.
+    (tmp_path / "concept.csv").write_text(
+        "concept_id,vocabulary_id\n111,MedDRA\n222,MeSH\n333,LOINC\n",
+        encoding="utf-8",
+    )
+    # vocabularies.csv with counts must suppress < min_cell_count (10)
+    (tmp_path / "vocabularies.csv").write_text(
+        "vocabulary_id,record_count\nSNOMED,450\nOrphanet,3\n",
+        encoding="utf-8",
+    )
+
+    profile = extract_from_directory(tmp_path, SdcConfig(min_cell_count=10))
+    codes = {u.rsplit("/", 1)[-1] for u in profile.coding_systems}
+    assert codes == {"OHDSI-VOCAB", "SNOMED-CT"}
+
+
 def _seed_sql_tables(exec_fn) -> None:
     exec_fn(
         "CREATE TABLE cdm_source ("

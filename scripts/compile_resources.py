@@ -1,20 +1,41 @@
-"""Compile official HealthDCAT-AP Release 8 and OMOP CDM v5.4 artifacts into package resources."""
+"""Compile official HealthDCAT-AP Release 8 and OMOP CDM v5.3/v5.4 artifacts into resources.
+
+Fetches upstream specifications from immutable pinned commits/tags on code.europa.eu and GitHub
+(or from a pre-populated local cache), compiles deterministic package resources, synchronizes the
+bundled demo fixtures from `examples/`, and writes `SOURCES_LOCK.json` with SHA-256 digests.
+"""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import gzip
+import hashlib
 import json
 import shutil
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urljoin
 
-DEFAULT_SCRATCH = Path(
-    "/home/antonio/.gemini/antigravity/brain/37b2aa0d-a402-4565-9278-869b4fd6a7f5/scratch"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CACHE_DIR = REPO_ROOT / ".cache" / "upstream"
+EXAMPLES_DIR = REPO_ROOT / "examples"
+PKG_RESOURCES = REPO_ROOT / "src" / "omop2healthdcat" / "resources"
+
+HEALTHDCAT_RELEASE = "release-8"
+HEALTHDCAT_COMMIT = "cd7841fcb98bedbc567364e27ae0d8740fde84cd"
+HEALTHDCAT_RAW_BASE = (
+    f"https://code.europa.eu/healthdataeu/healthdcat-ap/-/raw/{HEALTHDCAT_COMMIT}"
+    f"/public/releases/{HEALTHDCAT_RELEASE}/html/shacl/HealthDCAT-AP_validator"
+    "/config/rdf-validator/ehds"
 )
-PKG_RESOURCES = Path(__file__).resolve().parent.parent / "src" / "omop2healthdcat" / "resources"
+
+OHDSI_CDM_TAGS = {
+    "5.4": "v5.4.0",
+    "5.3": "v5.3.2",
+}
+OHDSI_RAW_BASE = "https://raw.githubusercontent.com/OHDSI/CommonDataModel"
 
 SHACL_FILES = [
     "shapes/graph-guard.ttl",
@@ -54,6 +75,21 @@ VOCAB_FILES = [
     "standard.rdf",
 ]
 
+OHDSI_CSV_FILES = {
+    "OMOP_CDMv5.4_Table_Level.csv": (
+        f"{OHDSI_RAW_BASE}/{OHDSI_CDM_TAGS['5.4']}/inst/csv/OMOP_CDMv5.4_Table_Level.csv"
+    ),
+    "OMOP_CDMv5.4_Field_Level.csv": (
+        f"{OHDSI_RAW_BASE}/{OHDSI_CDM_TAGS['5.4']}/inst/csv/OMOP_CDMv5.4_Field_Level.csv"
+    ),
+    "OMOP_CDMv5.3_Table_Level.csv": (
+        f"{OHDSI_RAW_BASE}/{OHDSI_CDM_TAGS['5.3']}/inst/csv/OMOP_CDMv5.3_Table_Level.csv"
+    ),
+    "OMOP_CDMv5.3_Field_Level.csv": (
+        f"{OHDSI_RAW_BASE}/{OHDSI_CDM_TAGS['5.3']}/inst/csv/OMOP_CDMv5.3_Field_Level.csv"
+    ),
+}
+
 XML_BASE = "{http://www.w3.org/XML/1998/namespace}base"
 XML_LANG = "{http://www.w3.org/XML/1998/namespace}lang"
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -81,9 +117,47 @@ OMOP_TO_CSVW_DATATYPE = {
 }
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download_if_missing(url: str, dest: Path) -> None:
+    if dest.is_file() and dest.stat().st_size > 0:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "omop2healthdcat-resource-compiler"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read()
+    dest.write_bytes(data)
+
+
+def ensure_upstream_cache(cache_dir: Path) -> tuple[Path, Path]:
+    """Fetch pinned HealthDCAT-AP Release 8 and OHDSI CDM CSVs into `cache_dir` if absent."""
+    ehds_dir = cache_dir / "ehds"
+    ohdsi_dir = cache_dir / "ohdsi"
+
+    for rel in SHACL_FILES:
+        _download_if_missing(f"{HEALTHDCAT_RAW_BASE}/{rel}", ehds_dir / rel)
+
+    for vf in VOCAB_FILES:
+        _download_if_missing(
+            f"{HEALTHDCAT_RAW_BASE}/catalogue/{vf}",
+            ehds_dir / "catalogue" / vf,
+        )
+
+    for fname, url in OHDSI_CSV_FILES.items():
+        _download_if_missing(url, ohdsi_dir / fname)
+
+    return ehds_dir, ohdsi_dir
+
+
 def copy_shacl_shapes(ehds_dir: Path, out_dir: Path) -> int:
     """Copy exact Release 8 SHACL files needed for offline public/restricted/non-public checks."""
-    shacl_out = out_dir / "shacl" / "release-8"
+    shacl_out = out_dir / "shacl" / HEALTHDCAT_RELEASE
     for rel in SHACL_FILES:
         src = ehds_dir / rel
         dst = shacl_out / rel
@@ -93,7 +167,7 @@ def copy_shacl_shapes(ehds_dir: Path, out_dir: Path) -> int:
 
 
 def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
-    """Compile the 19 official EU SKOS NAL files into a fast gzipped JSON lookup index."""
+    """Compile the 19 official EU SKOS NAL files into a deterministic gzipped JSON lookup index."""
     concept_meta: dict[str, dict[str, set[str] | str | None]] = {}
     catalogue_dir = ehds_dir / "catalogue"
 
@@ -162,8 +236,12 @@ def compile_eu_skos_index(ehds_dir: Path, out_dir: Path) -> int:
 
     out_path = out_dir / "eu_skos_index.json.gz"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(out_path, "wt", encoding="utf-8") as fp:
-        json.dump(serializable, fp, ensure_ascii=False, sort_keys=True)
+    payload_bytes = json.dumps(serializable, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    with (
+        out_path.open("wb") as raw_fp,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_fp, mtime=0) as gz_fp,
+    ):
+        gz_fp.write(payload_bytes)
     return len(serializable)
 
 
@@ -221,26 +299,81 @@ def compile_omop_fields(
     return len(tables), field_count
 
 
+def sync_demo_fixtures(examples_dir: Path, out_dir: Path) -> int:
+    """Sync canonical `examples/` demo files into `resources/demo/` so wheel & repo match."""
+    demo_out = out_dir / "demo"
+    ares_dst = demo_out / "ares_export"
+    if ares_dst.exists():
+        shutil.rmtree(ares_dst)
+    ares_dst.mkdir(parents=True, exist_ok=True)
+
+    copied = 0
+    for src_file in sorted((examples_dir / "demo_ares_export").iterdir()):
+        if src_file.is_file():
+            shutil.copy2(src_file, ares_dst / src_file.name)
+            copied += 1
+
+    shutil.copy2(examples_dir / "governance.hospital-es.yaml", demo_out / "governance.yaml")
+    return copied + 1
+
+
+def write_sources_lock(out_dir: Path) -> Path:
+    """Write deterministic SHA-256 manifest of compiled resources and pinned upstream refs."""
+    artifacts: dict[str, str] = {}
+    for file_path in sorted(out_dir.rglob("*")):
+        if not file_path.is_file() or file_path.name == "SOURCES_LOCK.json":
+            continue
+        rel = file_path.relative_to(out_dir).as_posix()
+        artifacts[rel] = _sha256_file(file_path)
+
+    lock_payload = {
+        "upstream_sources": {
+            "healthdcat_ap": {
+                "repository": "https://code.europa.eu/HealthDataEU/HealthDCAT-AP",
+                "release": HEALTHDCAT_RELEASE,
+                "commit": HEALTHDCAT_COMMIT,
+            },
+            "ohdsi_cdm": {
+                "repository": "https://github.com/OHDSI/CommonDataModel",
+                "tags": OHDSI_CDM_TAGS,
+            },
+        },
+        "compiled_artifacts_sha256": artifacts,
+    }
+    lock_path = out_dir / "SOURCES_LOCK.json"
+    lock_path.write_text(
+        json.dumps(lock_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return lock_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scratch-dir", type=Path, default=DEFAULT_SCRATCH)
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="Directory to cache downloaded pinned upstream HealthDCAT-AP and OHDSI files.",
+    )
+    parser.add_argument(
+        "--ehds-dir",
+        type=Path,
+        default=None,
+        help="Optional local path to HealthDCAT-AP ehds validator directory (skips download).",
+    )
+    parser.add_argument(
+        "--ohdsi-dir",
+        type=Path,
+        default=None,
+        help="Optional local path to OHDSI CDM CSV directory (skips download).",
+    )
     parser.add_argument("--output-dir", type=Path, default=PKG_RESOURCES)
     args = parser.parse_args()
 
-    ehds_dir = (
-        args.scratch_dir
-        / "HealthDCAT-AP"
-        / "public"
-        / "releases"
-        / "release-8"
-        / "html"
-        / "shacl"
-        / "HealthDCAT-AP_validator"
-        / "config"
-        / "rdf-validator"
-        / "ehds"
-    )
-    ohdsi_dir = args.scratch_dir / "ohdsi"
+    if args.ehds_dir and args.ohdsi_dir:
+        ehds_dir, ohdsi_dir = args.ehds_dir, args.ohdsi_dir
+    else:
+        ehds_dir, ohdsi_dir = ensure_upstream_cache(args.cache_dir)
 
     n_shacl = copy_shacl_shapes(ehds_dir, args.output_dir)
     n_skos = compile_eu_skos_index(ehds_dir, args.output_dir)
@@ -260,10 +393,13 @@ def main() -> None:
         field_csv="OMOP_CDMv5.3_Field_Level.csv",
         out_json="omop_cdm_v53_fields.json",
     )
+    n_demo = sync_demo_fixtures(EXAMPLES_DIR, args.output_dir)
+    lock_path = write_sources_lock(args.output_dir)
     print(
         f"Compiled {n_shacl} SHACL files, {n_skos} EU SKOS concepts, "
-        f"OMOP v5.4 ({n_t54} tables/{n_f54} fields), and "
-        f"OMOP v5.3 ({n_t53} tables/{n_f53} fields) into {args.output_dir}"
+        f"OMOP v5.4 ({n_t54} tables/{n_f54} fields), "
+        f"OMOP v5.3 ({n_t53} tables/{n_f53} fields), "
+        f"synced {n_demo} demo files, and wrote {lock_path.name}"
     )
 
 
