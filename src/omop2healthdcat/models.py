@@ -9,6 +9,14 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
+CountStatus = Literal[
+    "rounded",
+    "rounded_up_to_floor",
+    "exact",
+    "suppressed_small_cell",
+    "not_available",
+]
+
 
 class SdcConfig(BaseModel):
     """Statistical Disclosure Control (SDC) policy applied during extraction."""
@@ -18,6 +26,7 @@ class SdcConfig(BaseModel):
     record_rounding: int = Field(default=1000, ge=1)
     age_lower_percentile: float = Field(default=0.10, ge=0.0, lt=0.5)
     age_upper_percentile: float = Field(default=0.90, gt=0.5, le=1.0)
+    age_basis: Literal["entry", "observed_person_years"] = "entry"
     temporal_granularity: Literal["month", "year"] = "month"
 
 
@@ -102,6 +111,8 @@ class GovernanceConfig(BaseModel):
     relations: list[str] = Field(default_factory=list)
     retention_start: date | None = None
     retention_end: date | None = None
+    min_typical_age_override: int | None = Field(default=None, ge=0, le=120)
+    max_typical_age_override: int | None = Field(default=None, ge=0, le=120)
     distributions: list[DistributionConfig] = Field(min_length=1)
     analytics_url: str | None = None
     sample_url: str | None = None
@@ -120,6 +131,15 @@ class GovernanceConfig(BaseModel):
                 "GovernanceConfig 'dataset_types' requires at least one entry when "
                 "access_rights is 'NON_PUBLIC' (e.g. ['STATISTICAL'] or ['SYNTHETIC_DATA']; "
                 "run 'omop2healthdcat vocab dataset-type')."
+            )
+        if (
+            self.min_typical_age_override is not None
+            and self.max_typical_age_override is not None
+            and self.min_typical_age_override > self.max_typical_age_override
+        ):
+            raise ValueError(
+                "GovernanceConfig 'min_typical_age_override' cannot exceed "
+                "'max_typical_age_override'."
             )
         return self
 
@@ -148,13 +168,10 @@ class SdcAuditTrace(BaseModel):
     min_cell_count: int
     person_rounding: int
     record_rounding: int
-    individuals_status: Literal["rounded", "exact", "suppressed_small_cell", "not_available"] = (
-        "not_available"
-    )
-    records_status: Literal["rounded", "exact", "suppressed_small_cell", "not_available"] = (
-        "not_available"
-    )
+    individuals_status: CountStatus = "not_available"
+    records_status: CountStatus = "not_available"
     suppressed_tables: list[str] = Field(default_factory=list)
+    upstream_censored_cells: int = 0
     age_method: str = "not_available"
     temporal_truncation: str = "not_available"
 
@@ -182,5 +199,6 @@ class DatasetProfile(BaseModel):
     populated_tables: list[str] = Field(default_factory=list)
     personal_data_types: list[str] = Field(default_factory=list)
     clinical_domains: list[str] = Field(default_factory=list)
+    extraction_warnings: list[str] = Field(default_factory=list)
     dqd: DqdSummary | None = None
     sdc_audit: SdcAuditTrace | None = None

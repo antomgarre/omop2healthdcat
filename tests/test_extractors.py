@@ -6,9 +6,16 @@ from datetime import date
 from pathlib import Path
 
 import duckdb
+import pytest
+from rdflib import Namespace
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
+from omop2healthdcat.compiler import compile_healthdcat_graph
 from omop2healthdcat.extractors import extract_from_directory, extract_from_sql
-from omop2healthdcat.models import SdcConfig
+from omop2healthdcat.extractors.sql import _SqlAdapter
+from omop2healthdcat.models import GovernanceConfig, SdcConfig
+from omop2healthdcat.validator import validate_healthdcat_graph
 
 
 def test_extract_from_achilles_csv_directory_applies_sdc_and_dqd() -> None:
@@ -27,6 +34,8 @@ def test_extract_from_achilles_csv_directory_applies_sdc_and_dqd() -> None:
     assert "device_exposure" not in profile.populated_tables
     assert profile.sdc_audit is not None
     assert profile.sdc_audit.suppressed_tables == ["device_exposure"]
+    assert profile.sdc_audit.upstream_censored_cells == 1
+    assert profile.sdc_audit.age_method == "achilles_103_entry_age_p10_p90"
     assert "condition_occurrence" in profile.populated_tables
     assert profile.dqd is not None and profile.dqd.pct_passed == 98.42
     assert any(u.endswith("/SNOMED-CT") for u in profile.coding_systems)
@@ -83,6 +92,8 @@ def test_extract_from_pure_ohdsi_ares_directory(tmp_path: Path) -> None:
     assert profile.number_of_records == 37000
     assert profile.min_typical_age == 40
     assert profile.max_typical_age == 80
+    assert profile.sdc_audit is not None
+    assert profile.sdc_audit.age_method == "achilles_101_entry_histogram_p10_p90"
     assert profile.temporal_start == date(2018, 1, 1)
     assert profile.temporal_end == date(2025, 12, 31)
     assert profile.populated_tables == [
@@ -125,6 +136,50 @@ def test_directory_extractor_ignores_unreferenced_concepts_and_small_vocab_count
     assert codes == {"OHDSI-VOCAB", "SNOMED-CT"}
 
 
+def test_aggregate_before_sdc_suppression_and_source_concept_vocabularies(tmp_path: Path) -> None:
+    (tmp_path / "cdm_source.csv").write_text(
+        "cdm_source_name,cdm_source_abbreviation,cdm_version\n"
+        '"Aggregate First Node","AGG_NODE","5.4"\n',
+        encoding="utf-8",
+    )
+    # 10 distinct condition concepts with 4 records each -> domain sum = 40 (>= 10):
+    #   - condition_occurrence MUST be populated and its 40 records counted (elevated to floor 1000)
+    #   - individual rare concept vocabularies with count=4 (< 10) MUST NOT leak (Orphanet hidden)
+    #   - source concept analysis 425 with count=25 (>= 10) MUST discover ICD10ES -> ICD-10-NAT
+    #   - fallback total analysis 1830 (measurement=120) works when 1801 is absent
+    rows = [
+        "analysis_id,stratum_1,stratum_3,count_value",
+        "1,,,15",
+        *[f"401,{9000 + i},,4" for i in range(10)],
+        "425,70001,,25",
+        "1830,,,120",
+        "2101,80001,,-5",
+    ]
+    (tmp_path / "achilles_results.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    concept_rows = [
+        "concept_id,vocabulary_id",
+        *[f"{9000 + i},Orphanet" for i in range(10)],
+        "70001,ICD10ES",
+    ]
+    (tmp_path / "concept.csv").write_text("\n".join(concept_rows) + "\n", encoding="utf-8")
+
+    profile = extract_from_directory(tmp_path, SdcConfig(min_cell_count=10))
+    assert profile.number_of_unique_individuals == 100
+    # 40 (condition_occurrence) + 120 (measurement via 1830) = 160 -> elevated to floor 1000
+    assert profile.number_of_records == 1000
+    assert profile.sdc_audit is not None
+    assert profile.sdc_audit.individuals_status == "rounded_up_to_floor"
+    assert profile.sdc_audit.records_status == "rounded_up_to_floor"
+    assert profile.sdc_audit.upstream_censored_cells == 1
+    assert "condition_occurrence" in profile.populated_tables
+    assert "measurement" in profile.populated_tables
+    assert "device_exposure" in profile.sdc_audit.suppressed_tables
+
+    codes = {u.rsplit("/", 1)[-1] for u in profile.coding_systems}
+    assert "ICD-10-NAT" in codes
+    assert "ORPHACODE" not in codes  # rare (< 10) concept vocabulary must NOT leak!
+
+
 def _seed_sql_tables(exec_fn) -> None:
     exec_fn(
         "CREATE TABLE cdm_source ("
@@ -149,6 +204,7 @@ def _seed_sql_tables(exec_fn) -> None:
         (112, "202606", "", 220),
         (400, "201826", "", 850),
         (401, "201826", "", 4300),
+        (425, "45500001", "", 640),  # source concept (ICD10PCS -> PROC-CODES-NAT)
         (501, "0", "", 45),
         (901, "1503297", "", 1100),  # drug_era: must NOT double-count into number_of_records
         (1001, "201826", "", 2200),  # condition_era: must NOT double-count into number_of_records
@@ -165,7 +221,9 @@ def _seed_sql_tables(exec_fn) -> None:
     exec_fn("INSERT INTO achilles_results_dist VALUES (103, 2540, 22.0, 81.0)")
 
     exec_fn("CREATE TABLE concept (concept_id INTEGER, vocabulary_id TEXT)")
-    exec_fn("INSERT INTO concept VALUES (201826, 'SNOMED'), (3004410, 'LOINC')")
+    exec_fn(
+        "INSERT INTO concept VALUES (201826, 'SNOMED'), (3004410, 'LOINC'), (45500001, 'ICD10PCS')"
+    )
 
     exec_fn(
         "CREATE TABLE dqdashboard_results (check_name TEXT, failed INTEGER, not_applicable INTEGER)"
@@ -193,13 +251,14 @@ def test_extract_from_sqlite_and_duckdb(tmp_path: Path) -> None:
         profile = extract_from_sql(url, SdcConfig())
         assert profile.cdm_source_abbreviation == "SQL_NODE"
         assert profile.number_of_unique_individuals == 2500
-        # 4300 + 45 (death) + 9800 = 14145 -> rounds to 14000 (drug_era & condition_era excluded!)
+        # 4300 + 45 + 9800 + 5 = 14150 -> rounds to 14000 (eras excluded)
         assert profile.number_of_records == 14000
         assert profile.min_typical_age == 22
         assert profile.max_typical_age == 81
         assert "device_exposure" not in profile.populated_tables
         assert profile.sdc_audit is not None
         assert profile.sdc_audit.suppressed_tables == ["device_exposure"]
+        assert profile.extraction_warnings == []
         for expected_tbl in (
             "condition_occurrence",
             "measurement",
@@ -211,10 +270,11 @@ def test_extract_from_sqlite_and_duckdb(tmp_path: Path) -> None:
         assert profile.dqd is not None and profile.dqd.pct_passed == 75.0
         assert any(u.endswith("/SNOMED-CT") for u in profile.coding_systems)
         assert any(u.endswith("/LOINC") for u in profile.coding_systems)
+        assert any(u.endswith("/PROC-CODES-NAT") for u in profile.coding_systems)
 
 
-def test_birth_cohort_longitudinal_max_typical_age(tmp_path: Path) -> None:
-    sqlite_path = tmp_path / "birth_cohort.sqlite"
+def test_age_basis_entry_vs_observed_person_years_and_governance_override(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "longitudinal_cohort.sqlite"
     with sqlite3.connect(sqlite_path) as conn:
         conn.execute("CREATE TABLE cdm_source (cdm_source_name TEXT, cdm_version TEXT)")
         conn.execute("INSERT INTO cdm_source VALUES ('Synthea Birth Cohort', 'v5.3.1')")
@@ -222,42 +282,88 @@ def test_birth_cohort_longitudinal_max_typical_age(tmp_path: Path) -> None:
             "CREATE TABLE achilles_results "
             "(analysis_id INTEGER, stratum_1 TEXT, stratum_3 TEXT, count_value INTEGER)"
         )
-        conn.execute("INSERT INTO achilles_results VALUES (1, '', '', 2694)")
-        conn.execute(
-            "CREATE TABLE achilles_results_dist "
-            "(analysis_id INTEGER, count_value INTEGER, p10_value DOUBLE, p90_value DOUBLE)"
-        )
-        # Birth cohort: entry age 103 p10=0, p90=0, follow-up 105 p90=25893 days (~71 years)
-        conn.execute("INSERT INTO achilles_results_dist VALUES (103, 2694, 0.0, 0.0)")
-        conn.execute("INSERT INTO achilles_results_dist VALUES (105, 5343, 2800.0, 25893.0)")
-        conn.commit()
-
-    profile = extract_from_sql(f"sqlite:///{sqlite_path}", SdcConfig())
-    assert profile.min_typical_age == 0
-    assert profile.max_typical_age == 71
-    assert profile.sdc_audit is not None
-    assert profile.sdc_audit.age_method == "entry_p10_plus_longitudinal_followup_p90"
-
-    # Also test fallback via analysis_id=116 age deciles when analysis 105 is absent
-    sqlite_dec = tmp_path / "decile_cohort.sqlite"
-    with sqlite3.connect(sqlite_dec) as conn:
-        conn.execute("CREATE TABLE cdm_source (cdm_source_name TEXT, cdm_version TEXT)")
-        conn.execute("INSERT INTO cdm_source VALUES ('Decile Cohort', '5.3')")
-        conn.execute(
-            "CREATE TABLE achilles_results "
-            "(analysis_id INTEGER, stratum_1 TEXT, stratum_3 TEXT, count_value INTEGER)"
-        )
         conn.execute("INSERT INTO achilles_results VALUES (1, '', '', 500)")
         conn.execute("INSERT INTO achilles_results VALUES (116, '2015', '1', 200)")
-        conn.execute("INSERT INTO achilles_results VALUES (116, '2015', '6', 250)")
-        conn.execute("INSERT INTO achilles_results VALUES (116, '2015', '7', 50)")
+        conn.execute("INSERT INTO achilles_results VALUES (116, '2015', '6', 200)")
+        conn.execute("INSERT INTO achilles_results VALUES (116, '2015', '7', 100)")
         conn.execute(
             "CREATE TABLE achilles_results_dist "
             "(analysis_id INTEGER, count_value INTEGER, p10_value DOUBLE, p90_value DOUBLE)"
         )
+        # Entry age is 0..0 (birth cohort); analysis 105 is ignored (no invalid percentile sum!)
         conn.execute("INSERT INTO achilles_results_dist VALUES (103, 500, 0.0, 0.0)")
+        conn.execute("INSERT INTO achilles_results_dist VALUES (105, 500, 2800.0, 25893.0)")
         conn.commit()
 
-    prof_dec = extract_from_sql(f"sqlite:///{sqlite_dec}", SdcConfig())
-    assert prof_dec.min_typical_age == 0
-    assert prof_dec.max_typical_age == 65
+    # 1. Default age_basis="entry" reports exact entry-age p10/p90 from analysis 103
+    prof_entry = extract_from_sql(f"sqlite:///{sqlite_path}", SdcConfig())
+    assert prof_entry.min_typical_age == 0
+    assert prof_entry.max_typical_age == 0
+    assert prof_entry.sdc_audit is not None
+    assert prof_entry.sdc_audit.age_method == "achilles_103_entry_age_p10_p90"
+
+    # 2. Explicit age_basis="observed_person_years" computes p10/p90 strictly from 116 deciles
+    prof_py = extract_from_sql(
+        f"sqlite:///{sqlite_path}",
+        SdcConfig(age_basis="observed_person_years"),
+    )
+    assert prof_py.min_typical_age == 10
+    assert prof_py.max_typical_age == 79
+    assert prof_py.sdc_audit is not None
+    assert prof_py.sdc_audit.age_method == "achilles_116_person_year_decile_p10_p90"
+
+    # 3. Governance typical-age overrides take precedence cleanly in RDF compilation
+    gov_path = Path(__file__).resolve().parent.parent / "examples" / "governance.hospital-es.yaml"
+    gov = GovernanceConfig.from_yaml(gov_path).model_copy(
+        update={"min_typical_age_override": 18, "max_typical_age_override": 85}
+    )
+    graph = compile_healthdcat_graph(prof_entry, gov)
+    rep = validate_healthdcat_graph(graph)
+    assert rep.violations == []
+    healthdcatap = Namespace("http://healthdataportal.eu/ns/health#")
+    assert int(str(next(graph.objects(None, healthdcatap.minTypicalAge)))) == 18
+    assert int(str(next(graph.objects(None, healthdcatap.maxTypicalAge)))) == 85
+
+
+def test_sql_identifier_validation_readonly_session_and_optional_warnings(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "minimal_achilles.sqlite"
+    with sqlite3.connect(sqlite_path) as conn:
+        # Minimal DB with ONLY achilles_results (no stratum_3, no cdm_source, no dist, no dqd)
+        conn.execute(
+            "CREATE TABLE achilles_results "
+            "(analysis_id INTEGER, stratum_1 TEXT, count_value INTEGER)"
+        )
+        conn.execute("INSERT INTO achilles_results VALUES (0, 'Minimal SQL Source', 1)")
+        conn.execute("INSERT INTO achilles_results VALUES (1, '', 320)")
+        conn.commit()
+
+    url = f"sqlite:///{sqlite_path}"
+
+    # 1. SQL injection / invalid identifier characters in schema or dqd_table are rejected
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        extract_from_sql(url, cdm_schema="cdm; DROP TABLE achilles_results--")
+    with pytest.raises(ValueError, match="Invalid SQL identifier"):
+        extract_from_sql(url, dqd_table="dqd WHERE 1=1--")
+
+    # 2. _SqlAdapter opens SQLite file strictly in read-only mode (writes fail at DB engine level)
+    with _SqlAdapter(url) as db:
+        assert db._sa_conn is not None
+        with pytest.raises(OperationalError):
+            db._sa_conn.execute(text("INSERT INTO achilles_results VALUES (1, '', 999)"))
+
+    # 3. Missing optional tables & missing stratum_3 emit structured extraction_warnings
+    profile = extract_from_sql(url, SdcConfig())
+    assert profile.cdm_source_name == "Minimal SQL Source"
+    assert profile.number_of_unique_individuals == 300
+    assert len(profile.extraction_warnings) >= 3
+    assert any("cdm_source" in w for w in profile.extraction_warnings)
+    assert any("stratum_3" in w for w in profile.extraction_warnings)
+    assert any("achilles_results_dist" in w for w in profile.extraction_warnings)
+
+    # 4. Missing mandatory achilles_results table MUST raise (never swallowed silently)
+    empty_sqlite = tmp_path / "empty.sqlite"
+    with sqlite3.connect(empty_sqlite) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+        conn.commit()
+    with pytest.raises(OperationalError):
+        extract_from_sql(f"sqlite:///{empty_sqlite}", SdcConfig())

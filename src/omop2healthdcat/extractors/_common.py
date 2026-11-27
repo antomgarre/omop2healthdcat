@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from ..models import DatasetProfile, DqdSummary, SdcAuditTrace, SdcConfig
+from ..models import DatasetProfile, DqdSummary, GovernanceConfig, SdcAuditTrace, SdcConfig
 from ..privacy import (
     clamp_typical_age_bounds,
+    percentiles_from_age_deciles,
     percentiles_from_age_histogram,
-    suppress_and_round,
+    suppress_and_round_with_status,
     truncate_yyyymm_bounds,
 )
 from ..vocab_mapper import map_omop_vocabularies
@@ -28,6 +31,34 @@ DOMAIN_RECORD_ANALYSES: dict[int, tuple[str, str]] = {
     1801: ("measurement", "Measurements"),
     2101: ("device_exposure", "Devices"),
     2201: ("note", "Clinical Notes"),
+}
+
+# Unstratified in-observation domain totals used strictly as fallback when *01 is absent
+DOMAIN_TOTAL_RECORD_ANALYSES: dict[int, str] = {
+    230: "visit_occurrence",
+    430: "condition_occurrence",
+    530: "death",
+    630: "procedure_occurrence",
+    730: "drug_exposure",
+    830: "observation",
+    1330: "visit_detail",
+    1830: "measurement",
+    2130: "device_exposure",
+}
+
+# Source-concept record counts (*_source_concept_id in stratum_1) for local coding-system discovery
+SOURCE_CONCEPT_ANALYSES: dict[int, str] = {
+    225: "visit_occurrence",
+    325: "provider",
+    425: "condition_occurrence",
+    525: "death",
+    625: "procedure_occurrence",
+    725: "drug_exposure",
+    825: "observation",
+    1325: "visit_detail",
+    1425: "payer_plan_period",
+    1825: "measurement",
+    2125: "device_exposure",
 }
 
 # Derived eras, payer periods, and structural tables (tracked for CSVW, NOT summed into records)
@@ -63,6 +94,23 @@ DOMAIN_PERSON_ANALYSES: dict[int, str] = {
     2200: "note",
 }
 
+_AUX_RECORD_ANALYSES: frozenset[int] = frozenset(
+    {301, 901, 1001, 1101, 1201, 1409, 1411} | set(SOURCE_CONCEPT_ANALYSES)
+)
+_AUX_PERSON_ANALYSES: frozenset[int] = frozenset({300, 1100, 1200})
+_CONCEPT_STRATUM1_ANALYSES: frozenset[int] = frozenset(
+    set(DOMAIN_RECORD_ANALYSES) | set(DOMAIN_PERSON_ANALYSES) | set(SOURCE_CONCEPT_ANALYSES)
+)
+
+ACHILLES_NEEDED_ANALYSIS_IDS: frozenset[int] = frozenset(
+    {0, 1, 2, 4, 101, 111, 112, 116}
+    | set(DOMAIN_RECORD_ANALYSES)
+    | set(DOMAIN_TOTAL_RECORD_ANALYSES)
+    | set(DOMAIN_PERSON_ANALYSES)
+    | set(SOURCE_CONCEPT_ANALYSES)
+    | set(AUXILIARY_TABLE_ANALYSES)
+)
+
 CANONICAL_TABLE_ORDER = [
     "person",
     "observation_period",
@@ -86,13 +134,221 @@ CANONICAL_TABLE_ORDER = [
 ]
 
 
+@dataclass
+class AchillesSignals:
+    """Mutable accumulator for raw Achilles signals prior to output-level SDC suppression."""
+
+    raw_persons: int | None = None
+    raw_records_by_domain: dict[str, int] = field(default_factory=dict)
+    populated_tables: set[str] = field(default_factory=set)
+    suppressed_candidates: set[str] = field(default_factory=set)
+    upstream_censored_cells: int = 0
+    dist_age_bounds: tuple[float | None, float | None] = (None, None)
+    age_histogram_bins: list[tuple[int, int]] = field(default_factory=list)
+    observed_age_decile_bins: list[tuple[int, int]] = field(default_factory=list)
+    observed_yyyymms: list[str] = field(default_factory=list)
+    has_gender: bool = False
+    has_non_zero_race: bool = False
+    referenced_concept_ids: set[int] = field(default_factory=set)
+
+
 def table_for_analysis(analysis_id: int) -> str | None:
     """Return OMOP table name associated with an Achilles analysis_id, if any."""
+    if analysis_id == 1:
+        return "person"
+    if analysis_id in (111, 112):
+        return "observation_period"
     if analysis_id in DOMAIN_RECORD_ANALYSES:
         return DOMAIN_RECORD_ANALYSES[analysis_id][0]
+    if analysis_id in DOMAIN_TOTAL_RECORD_ANALYSES:
+        return DOMAIN_TOTAL_RECORD_ANALYSES[analysis_id]
     if analysis_id in DOMAIN_PERSON_ANALYSES:
         return DOMAIN_PERSON_ANALYSES[analysis_id]
+    if analysis_id in SOURCE_CONCEPT_ANALYSES:
+        return SOURCE_CONCEPT_ANALYSES[analysis_id]
     return AUXILIARY_TABLE_ANALYSES.get(analysis_id)
+
+
+def accumulate_achilles_results(
+    rows: Iterable[dict[str, Any]],
+    sdc_cfg: SdcConfig,
+    cdm_meta: dict[str, Any],
+    signals: AchillesSignals,
+) -> None:
+    """Aggregate Achilles rows first and apply `min_cell_count` at table/concept boundaries."""
+    min_cell = sdc_cfg.min_cell_count
+    fallback_records_by_domain: dict[str, int] = {}
+    aux_records_by_analysis: dict[tuple[str, int], int] = {}
+    person_max_by_table: dict[str, int] = {}
+
+    for row in rows:
+        aid = safe_int(row.get("analysis_id"))
+        cnt = safe_int(row.get("count_value"))
+        if aid is None or cnt is None:
+            continue
+
+        s1 = str(row.get("stratum_1") or "").strip()
+
+        # Analysis 0 stores CDM source name metadata (count_value is typically 1, not patient data)
+        if aid == 0:
+            if not cdm_meta.get("cdm_source_name") and s1:
+                cdm_meta["cdm_source_name"] = s1
+            continue
+
+        mapped_tbl = table_for_analysis(aid)
+        if cnt < 0:
+            signals.upstream_censored_cells += 1
+            if mapped_tbl:
+                signals.suppressed_candidates.add(mapped_tbl)
+            continue
+        if cnt == 0:
+            continue
+
+        if aid == 1:
+            signals.raw_persons = cnt
+            if cnt >= min_cell:
+                signals.populated_tables.add("person")
+            else:
+                signals.suppressed_candidates.add("person")
+            continue
+
+        if aid == 2:
+            if s1 and s1 != "0" and cnt >= min_cell:
+                signals.has_gender = True
+            continue
+
+        if aid == 4:
+            if s1 and s1 != "0" and cnt >= min_cell:
+                signals.has_non_zero_race = True
+            continue
+
+        if aid == 101:
+            age_val = safe_int(s1)
+            if age_val is not None:
+                signals.age_histogram_bins.append((age_val, cnt))
+            continue
+
+        if aid in (111, 112):
+            if len(s1) == 6 and s1.isdigit():
+                if cnt >= min_cell:
+                    signals.observed_yyyymms.append(s1)
+                    signals.populated_tables.add("observation_period")
+                else:
+                    signals.suppressed_candidates.add("observation_period")
+            continue
+
+        if aid == 116:
+            decile = safe_int(row.get("stratum_3"))
+            if decile is not None and 0 <= decile <= 12:
+                signals.observed_age_decile_bins.append((decile, cnt))
+            continue
+
+        # Aggregate disjoint event record counts BEFORE applying small-cell suppression
+        if aid in DOMAIN_RECORD_ANALYSES:
+            tbl, _ = DOMAIN_RECORD_ANALYSES[aid]
+            signals.raw_records_by_domain[tbl] = signals.raw_records_by_domain.get(tbl, 0) + cnt
+        elif aid in DOMAIN_TOTAL_RECORD_ANALYSES:
+            tbl = DOMAIN_TOTAL_RECORD_ANALYSES[aid]
+            fallback_records_by_domain[tbl] = max(fallback_records_by_domain.get(tbl, 0), cnt)
+
+        if aid in _AUX_RECORD_ANALYSES:
+            tbl = SOURCE_CONCEPT_ANALYSES.get(aid) or AUXILIARY_TABLE_ANALYSES[aid]
+            key = (tbl, aid)
+            aux_records_by_analysis[key] = aux_records_by_analysis.get(key, 0) + cnt
+
+        if aid in DOMAIN_PERSON_ANALYSES or aid in _AUX_PERSON_ANALYSES:
+            tbl = DOMAIN_PERSON_ANALYSES.get(aid) or AUXILIARY_TABLE_ANALYSES[aid]
+            person_max_by_table[tbl] = max(person_max_by_table.get(tbl, 0), cnt)
+
+        # Gate individual concept_id references strictly by min_cell_count to avoid rare-vocab leaks
+        if aid in _CONCEPT_STRATUM1_ANALYSES and cnt >= min_cell:
+            cid = safe_int(s1)
+            if cid and cid > 0:
+                signals.referenced_concept_ids.add(cid)
+
+    for tbl, f_cnt in fallback_records_by_domain.items():
+        if tbl not in signals.raw_records_by_domain:
+            signals.raw_records_by_domain[tbl] = f_cnt
+
+    for tbl, dom_total in signals.raw_records_by_domain.items():
+        if dom_total >= min_cell:
+            signals.populated_tables.add(tbl)
+        elif dom_total > 0:
+            signals.suppressed_candidates.add(tbl)
+
+    for (tbl, _), aux_total in aux_records_by_analysis.items():
+        if aux_total >= min_cell:
+            signals.populated_tables.add(tbl)
+        elif aux_total > 0:
+            signals.suppressed_candidates.add(tbl)
+
+    for tbl, p_max in person_max_by_table.items():
+        if p_max >= min_cell:
+            signals.populated_tables.add(tbl)
+        elif p_max > 0:
+            signals.suppressed_candidates.add(tbl)
+
+
+def accumulate_achilles_dist(
+    rows: Iterable[dict[str, Any]],
+    sdc_cfg: SdcConfig,
+    signals: AchillesSignals,
+) -> None:
+    """Extract pre-computed entry-age percentiles from Achilles analysis 103."""
+    for row in rows:
+        aid = safe_int(row.get("analysis_id"))
+        cnt = safe_int(row.get("count_value"))
+        if cnt is not None and cnt < 0:
+            signals.upstream_censored_cells += 1
+            continue
+        if cnt is not None and cnt < sdc_cfg.min_cell_count:
+            continue
+        if aid == 103 and signals.dist_age_bounds == (None, None):
+            signals.dist_age_bounds = (
+                safe_float(row.get("p10_value")),
+                safe_float(row.get("p90_value")),
+            )
+
+
+def apply_governance_to_profile(profile: DatasetProfile, gov: GovernanceConfig) -> DatasetProfile:
+    """Apply explicit governance typical-age overrides to a DatasetProfile consistently."""
+    if gov.min_typical_age_override is None and gov.max_typical_age_override is None:
+        return profile
+
+    eff_min = (
+        gov.min_typical_age_override
+        if gov.min_typical_age_override is not None
+        else profile.min_typical_age
+    )
+    eff_max = (
+        gov.max_typical_age_override
+        if gov.max_typical_age_override is not None
+        else profile.max_typical_age
+    )
+    if eff_min is not None and eff_max is not None and eff_min > eff_max:
+        raise ValueError(
+            f"Effective typical age range is invalid: min_typical_age ({eff_min}) "
+            f"> max_typical_age ({eff_max})."
+        )
+
+    dpv_types = list(profile.personal_data_types)
+    age_dpv = f"{DPV_PD_BASE}Age"
+    if (eff_min is not None or eff_max is not None) and age_dpv not in dpv_types:
+        dpv_types.insert(0, age_dpv)
+
+    new_audit = (
+        profile.sdc_audit.model_copy(update={"age_method": "governance_override"})
+        if profile.sdc_audit is not None
+        else None
+    )
+    return profile.model_copy(
+        update={
+            "min_typical_age": eff_min,
+            "max_typical_age": eff_max,
+            "personal_data_types": dpv_types,
+            "sdc_audit": new_audit,
+        }
+    )
 
 
 def parse_date_safe(val: Any) -> date | None:
@@ -207,31 +463,6 @@ def metadata_from_dqd(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _compute_attained_upper_age(
-    *,
-    min_age: int | None,
-    obs_length_p90_days: float | None,
-    observed_age_decile_bins: list[tuple[int, int]],
-    sdc: SdcConfig,
-) -> int | None:
-    if obs_length_p90_days is not None and obs_length_p90_days > 0:
-        obs_p90_years = int(round(obs_length_p90_days / 365.25))
-        base_entry = min_age if min_age is not None else 0
-        return min(120, base_entry + obs_p90_years)
-
-    if observed_age_decile_bins:
-        _, decile_high = percentiles_from_age_histogram(
-            observed_age_decile_bins,
-            p_low=sdc.age_lower_percentile,
-            p_high=sdc.age_upper_percentile,
-            min_cell_count=sdc.min_cell_count,
-        )
-        if decile_high is not None:
-            return min(120, decile_high + 5)
-
-    return None
-
-
 def build_profile_from_signals(
     *,
     cdm_meta: dict[str, Any],
@@ -247,63 +478,52 @@ def build_profile_from_signals(
     vocab_ids: set[str],
     dqd: DqdSummary | None,
     suppressed_candidates: set[str] | None = None,
-    obs_length_p90_days: float | None = None,
     observed_age_decile_bins: list[tuple[int, int]] | None = None,
+    upstream_censored_cells: int = 0,
+    extraction_warnings: list[str] | None = None,
 ) -> DatasetProfile:
     """Assemble and privacy-sanitize a DatasetProfile from raw extracted signals."""
     min_cell = sdc.min_cell_count
 
-    safe_persons = suppress_and_round(raw_persons, min_cell, sdc.person_rounding)
-    if raw_persons is None:
-        individuals_status = "not_available"
-    elif safe_persons is None:
-        individuals_status = "suppressed_small_cell"
-    elif sdc.person_rounding <= 1:
-        individuals_status = "exact"
-    else:
-        individuals_status = "rounded"
+    safe_persons, individuals_status = suppress_and_round_with_status(
+        raw_persons, min_cell, sdc.person_rounding
+    )
 
     raw_total_records = sum(v for v in raw_records_by_domain.values() if v and v > 0)
     has_records = raw_total_records > 0
-    safe_records = suppress_and_round(
+    safe_records, records_status = suppress_and_round_with_status(
         raw_total_records if has_records else None,
         min_cell,
         sdc.record_rounding,
     )
-    if not has_records:
-        records_status = "not_available"
-    elif safe_records is None:
-        records_status = "suppressed_small_cell"
-    elif sdc.record_rounding <= 1:
-        records_status = "exact"
-    else:
-        records_status = "rounded"
 
-    min_age, max_age = clamp_typical_age_bounds(*dist_age_bounds)
-    age_method = (
-        "entry_age_p10_p90" if (min_age is not None or max_age is not None) else "not_available"
-    )
-    if (min_age is None or max_age is None) and age_histogram_bins:
-        h_low, h_high = percentiles_from_age_histogram(
-            age_histogram_bins,
+    min_age: int | None = None
+    max_age: int | None = None
+    age_method = "not_available"
+    if sdc.age_basis == "observed_person_years":
+        min_age, max_age = percentiles_from_age_deciles(
+            observed_age_decile_bins or [],
             p_low=sdc.age_lower_percentile,
             p_high=sdc.age_upper_percentile,
             min_cell_count=min_cell,
         )
-        min_age = min_age if min_age is not None else h_low
-        max_age = max_age if max_age is not None else h_high
         if min_age is not None or max_age is not None:
-            age_method = "entry_age_p10_p90"
-
-    attained_p90 = _compute_attained_upper_age(
-        min_age=min_age,
-        obs_length_p90_days=obs_length_p90_days,
-        observed_age_decile_bins=observed_age_decile_bins or [],
-        sdc=sdc,
-    )
-    if attained_p90 is not None and (max_age is None or (max_age <= 1 and attained_p90 > max_age)):
-        max_age = attained_p90
-        age_method = "entry_p10_plus_longitudinal_followup_p90"
+            age_method = "achilles_116_person_year_decile_p10_p90"
+    else:
+        min_age, max_age = clamp_typical_age_bounds(*dist_age_bounds)
+        if min_age is not None or max_age is not None:
+            age_method = "achilles_103_entry_age_p10_p90"
+        if (min_age is None or max_age is None) and age_histogram_bins:
+            h_low, h_high = percentiles_from_age_histogram(
+                age_histogram_bins,
+                p_low=sdc.age_lower_percentile,
+                p_high=sdc.age_upper_percentile,
+                min_cell_count=min_cell,
+            )
+            if min_age is None and max_age is None and (h_low is not None or h_high is not None):
+                age_method = "achilles_101_entry_histogram_p10_p90"
+            min_age = min_age if min_age is not None else h_low
+            max_age = max_age if max_age is not None else h_high
 
     t_start, t_end = truncate_yyyymm_bounds(observed_yyyymms, sdc.temporal_granularity)
     temporal_truncation = sdc.temporal_granularity if (t_start or t_end) else "not_available"
@@ -342,9 +562,10 @@ def build_profile_from_signals(
         min_cell_count=min_cell,
         person_rounding=sdc.person_rounding,
         record_rounding=sdc.record_rounding,
-        individuals_status=individuals_status,  # type: ignore[arg-type]
-        records_status=records_status,  # type: ignore[arg-type]
+        individuals_status=individuals_status,
+        records_status=records_status,
         suppressed_tables=suppressed_tables,
+        upstream_censored_cells=upstream_censored_cells,
         age_method=age_method,
         temporal_truncation=temporal_truncation,
     )
@@ -386,6 +607,7 @@ def build_profile_from_signals(
         populated_tables=ordered_tables,
         personal_data_types=dpv_types,
         clinical_domains=clinical_domains,
+        extraction_warnings=list(extraction_warnings or []),
         dqd=dqd,
         sdc_audit=sdc_audit,
     )

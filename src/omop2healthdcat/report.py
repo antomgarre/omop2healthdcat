@@ -6,7 +6,8 @@ import html
 from datetime import UTC, datetime
 
 from .compiler.csvw import get_omop_table_column_counts, resolve_omop_schema_family
-from .models import DatasetProfile, GovernanceConfig, SdcAuditTrace
+from .extractors._common import apply_governance_to_profile
+from .models import CountStatus, DatasetProfile, GovernanceConfig, SdcAuditTrace
 from .validator import ValidationIssue, ValidationReport
 
 _UPSTREAM_EU_PREFIXES = (
@@ -73,6 +74,12 @@ def _format_coding_codes(coding_systems: list[str]) -> str:
     return ", ".join(uri.rsplit("/", 1)[-1] for uri in coding_systems)
 
 
+def _format_rounding_status(step: int, status: CountStatus) -> str:
+    if status == "rounded_up_to_floor":
+        return f"Step `{step}` (`rounded_up_to_floor` — elevated to minimum step floor)"
+    return f"Step `{step}` (`{status}`)"
+
+
 def render_audit_report_markdown(
     profile: DatasetProfile,
     gov: GovernanceConfig,
@@ -80,6 +87,7 @@ def render_audit_report_markdown(
     triple_count: int,
 ) -> str:
     """Render a clear, non-disclosive Markdown audit report for DPO sign-off."""
+    profile = apply_governance_to_profile(profile, gov)
     audit = _audit_trace(profile, gov)
     schema_family = resolve_omop_schema_family(profile.cdm_version)
     table_cols = get_omop_table_column_counts(profile.populated_tables, profile.cdm_version)
@@ -109,11 +117,12 @@ def render_audit_report_markdown(
         "| Control | Applied Policy / Outcome |",
         "| :--- | :--- |",
         f"| Small-cell suppression threshold (`min_cell_count`) | `< {audit.min_cell_count}` individuals/records suppressed |",
-        f"| Individual count rounding (`person_rounding`) | Step `{audit.person_rounding}` (`{audit.individuals_status}`) |",
-        f"| Record count rounding (`record_rounding`) | Step `{audit.record_rounding}` (`{audit.records_status}`) |",
+        f"| Individual count rounding (`person_rounding`) | {_format_rounding_status(audit.person_rounding, audit.individuals_status)} |",
+        f"| Record count rounding (`record_rounding`) | {_format_rounding_status(audit.record_rounding, audit.records_status)} |",
         f"| Typical age protection (`minTypicalAge` / `maxTypicalAge`) | `{audit.age_method}` (extreme min/max ages suppressed) |",
         f"| Temporal coverage generalization | Truncated to `{audit.temporal_truncation}` boundaries |",
         f"| Suppressed OMOP tables (`< min_cell_count` or `-5`) | {', '.join(audit.suppressed_tables) if audit.suppressed_tables else 'None'} |",
+        f"| Upstream pre-censored Achilles cells (`< 0`) | `{audit.upstream_censored_cells}` cells excluded from numeric sums |",
         "",
         "## 2. External Metadata Disclosure Summary",
         "",
@@ -151,6 +160,11 @@ def render_audit_report_markdown(
             lines.append(f"| `{tbl}` | {ncols} |")
     else:
         lines.append("| *(none)* | 0 |")
+
+    if profile.extraction_warnings:
+        lines.extend(["", "### Extraction Notes", ""])
+        for note in profile.extraction_warnings:
+            lines.append(f"- {note}")
 
     lines.extend(["", "## 4. SHACL Validation Details", ""])
     if validation.violations:
@@ -205,6 +219,7 @@ def render_audit_report_html(
 ) -> str:
     """Render a self-contained print-ready HTML audit report for DPO / Ethics review."""
     esc = html.escape
+    profile = apply_governance_to_profile(profile, gov)
     audit = _audit_trace(profile, gov)
     schema_family = resolve_omop_schema_family(profile.cdm_version)
     table_cols = get_omop_table_column_counts(profile.populated_tables, profile.cdm_version)
@@ -274,6 +289,24 @@ def render_audit_report_html(
     <ul>{up_items}</ul>
   </details>"""
 
+    ind_status_note = (
+        " &mdash; elevated to minimum step floor"
+        if audit.individuals_status == "rounded_up_to_floor"
+        else ""
+    )
+    rec_status_note = (
+        " &mdash; elevated to minimum step floor"
+        if audit.records_status == "rounded_up_to_floor"
+        else ""
+    )
+    extraction_notes_html = (
+        "<h3>Extraction Notes</h3><ul>"
+        + "".join(f"<li>{esc(note)}</li>" for note in profile.extraction_warnings)
+        + "</ul>"
+        if profile.extraction_warnings
+        else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -314,11 +347,12 @@ def render_audit_report_html(
   <h2>1. Statistical Disclosure Control (SDC) Policy</h2>
   <table>
     <tr><th>Small-cell suppression threshold</th><td>&lt; {audit.min_cell_count} individuals or records</td></tr>
-    <tr><th>Individual count rounding</th><td>Nearest {audit.person_rounding} (<code>{esc(audit.individuals_status)}</code>)</td></tr>
-    <tr><th>Record count rounding</th><td>Nearest {audit.record_rounding} (<code>{esc(audit.records_status)}</code>)</td></tr>
+    <tr><th>Individual count rounding</th><td>Nearest {audit.person_rounding} (<code>{esc(audit.individuals_status)}</code>{ind_status_note})</td></tr>
+    <tr><th>Record count rounding</th><td>Nearest {audit.record_rounding} (<code>{esc(audit.records_status)}</code>{rec_status_note})</td></tr>
     <tr><th>Typical age bounds</th><td><code>{esc(audit.age_method)}</code> (extreme min/max ages suppressed)</td></tr>
     <tr><th>Temporal coverage</th><td>Truncated to <code>{esc(audit.temporal_truncation)}</code></td></tr>
     <tr><th>Suppressed small-cell tables</th><td>{suppressed_html}</td></tr>
+    <tr><th>Upstream pre-censored Achilles cells (&lt; 0)</th><td><code>{audit.upstream_censored_cells}</code> cells excluded from numeric sums</td></tr>
   </table>
 
   <h2>2. Published Metadata Summary</h2>
@@ -344,6 +378,7 @@ def render_audit_report_html(
     <tr><th>OMOP Table</th><th>Documented Columns</th></tr>
     {table_rows_html}
   </table>
+  {extraction_notes_html}
 
   <h2>4. SHACL Validation Details</h2>
   {viol_html}

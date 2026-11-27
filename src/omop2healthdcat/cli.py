@@ -16,6 +16,7 @@ from rich.table import Table
 from . import __version__
 from .compiler import compile_healthdcat_graph, serialize_graph
 from .extractors import extract_from_directory, extract_from_sql
+from .extractors._common import apply_governance_to_profile
 from .models import GovernanceConfig
 from .report import render_audit_report_html, render_audit_report_markdown
 from .validator import AccessLevel, validate_healthdcat_graph
@@ -160,18 +161,26 @@ def generate(
     except (ValidationError, ValueError) as exc:
         err_console.print(f"[red]Invalid governance configuration ({governance}):[/red]\n{exc}")
         raise typer.Exit(code=2) from exc
-    if from_dir is not None:
-        profile = extract_from_directory(from_dir, gov.sdc)
-    else:
-        assert db_url is not None
-        profile = extract_from_sql(
-            db_url,
-            gov.sdc,
-            cdm_schema=cdm_schema,
-            results_schema=results_schema,
-            vocab_schema=vocab_schema,
-            dqd_json_path=dqd_json,
-        )
+    try:
+        if from_dir is not None:
+            profile = extract_from_directory(from_dir, gov.sdc)
+        else:
+            assert db_url is not None
+            profile = extract_from_sql(
+                db_url,
+                gov.sdc,
+                cdm_schema=cdm_schema,
+                results_schema=results_schema,
+                vocab_schema=vocab_schema,
+                dqd_json_path=dqd_json,
+            )
+        profile = apply_governance_to_profile(profile, gov)
+    except (FileNotFoundError, ValueError) as exc:
+        err_console.print(f"[red]Extraction error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    for warning_msg in profile.extraction_warnings:
+        err_console.print(f"[yellow]Extraction note:[/yellow] {warning_msg}")
 
     if dump_profile is not None:
         dump_profile.parent.mkdir(parents=True, exist_ok=True)
@@ -438,6 +447,7 @@ def init(
             "record_rounding": 1000,
             "age_lower_percentile": 0.10,
             "age_upper_percentile": 0.90,
+            "age_basis": "entry",
             "temporal_granularity": "month",
         },
     }
@@ -472,7 +482,9 @@ def demo(
     demo_root = pkg_resources.files("omop2healthdcat").joinpath("resources/demo")
     with pkg_resources.as_file(demo_root) as demo_path:
         gov = GovernanceConfig.from_yaml(demo_path / "governance.yaml")
-        profile = extract_from_directory(demo_path / "ares_export", gov.sdc)
+        profile = apply_governance_to_profile(
+            extract_from_directory(demo_path / "ares_export", gov.sdc), gov
+        )
 
     graph = compile_healthdcat_graph(profile, gov, include_catalog=False)
     report = validate_healthdcat_graph(graph)

@@ -8,6 +8,28 @@ from collections.abc import Iterable
 from datetime import date
 from typing import Literal
 
+from .models import CountStatus
+
+
+def suppress_and_round_with_status(
+    value: int | float | None,
+    min_cell_count: int = 10,
+    rounding_step: int = 100,
+) -> tuple[int | None, CountStatus]:
+    """Suppress counts below `min_cell_count`, round safely, and classify SDC outcome."""
+    if value is None:
+        return None, "not_available"
+    int_val = int(value)
+    if int_val <= 0 or int_val < min_cell_count:
+        return None, "suppressed_small_cell"
+    if rounding_step <= 1:
+        return int_val, "exact"
+    floor_min = max(min_cell_count, rounding_step)
+    if int_val < floor_min:
+        return floor_min, "rounded_up_to_floor"
+    rounded = int(math.floor((int_val + rounding_step / 2) / rounding_step) * rounding_step)
+    return max(rounded, floor_min), "rounded"
+
 
 def suppress_and_round(
     value: int | float | None,
@@ -15,16 +37,11 @@ def suppress_and_round(
     rounding_step: int = 100,
 ) -> int | None:
     """Suppress counts below `min_cell_count` (or negative Achilles codes) and round safely."""
-    if value is None:
-        return None
-    int_val = int(value)
-    if int_val <= 0 or int_val < min_cell_count:
-        return None
-    if rounding_step <= 1:
-        return int_val
-    rounded = int(math.floor((int_val + rounding_step / 2) / rounding_step) * rounding_step)
-    floor_min = max(min_cell_count, rounding_step)
-    return max(rounded, floor_min)
+    return suppress_and_round_with_status(
+        value,
+        min_cell_count=min_cell_count,
+        rounding_step=rounding_step,
+    )[0]
 
 
 def percentiles_from_age_histogram(
@@ -60,6 +77,43 @@ def percentiles_from_age_histogram(
             high_age = age
             break
 
+    return low_age, high_age
+
+
+def percentiles_from_age_deciles(
+    decile_bins: Iterable[tuple[int, int]],
+    p_low: float = 0.10,
+    p_high: float = 0.90,
+    min_cell_count: int = 10,
+) -> tuple[int | None, int | None]:
+    """Compute typical age bounds from Achilles analysis 116 observed person-year deciles."""
+    by_decile: dict[int, int] = {}
+    for decile, cnt in decile_bins:
+        if cnt is None or cnt <= 0:
+            continue
+        if 0 <= decile <= 12:
+            by_decile[int(decile)] = by_decile.get(int(decile), 0) + int(cnt)
+
+    total = sum(by_decile.values())
+    if total < min_cell_count or not by_decile:
+        return None, None
+
+    target_low = total * p_low
+    target_high = total * p_high
+
+    cum = 0
+    low_decile: int | None = None
+    high_decile: int | None = None
+    for decile, cnt in sorted(by_decile.items()):
+        cum += cnt
+        if low_decile is None and cum >= target_low:
+            low_decile = decile
+        if high_decile is None and cum >= target_high:
+            high_decile = decile
+            break
+
+    low_age = low_decile * 10 if low_decile is not None else None
+    high_age = min(120, high_decile * 10 + 9) if high_decile is not None else None
     return low_age, high_age
 
 

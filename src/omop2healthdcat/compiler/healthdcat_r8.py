@@ -9,6 +9,7 @@ from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RdfLiteral
 from rdflib.namespace import DCAT, DCTERMS, FOAF, PROV, RDF, RDFS, SKOS, XSD
 
+from ..extractors._common import apply_governance_to_profile
 from ..models import AgentConfig, DatasetProfile, GovernanceConfig
 from .csvw import add_omop_csvw_variables
 
@@ -87,6 +88,7 @@ def compile_healthdcat_graph(
     include_catalog: bool = False,
 ) -> Graph:
     """Compile a Layer-1 DatasetProfile + GovernanceConfig into HealthDCAT-AP Release 8 RDF."""
+    profile = apply_governance_to_profile(profile, gov)
     g = Graph()
     base = gov.dataset_uri_base.rstrip("/")
     slug = _slugify(profile.cdm_source_abbreviation or profile.cdm_source_name)
